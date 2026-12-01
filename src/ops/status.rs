@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::checks;
 use crate::cli::StatusArgs;
 use crate::config::NodeMeta;
 use crate::error::{OpsError, PlutoError};
@@ -181,12 +182,6 @@ pub async fn run_status(
     flake_ref: &str,
     args: &StatusArgs,
 ) -> Result<(), PlutoError> {
-    if args.checks {
-        return Err(PlutoError::UnimplementedCommand {
-            command: "status --checks",
-        });
-    }
-
     let started = Instant::now();
     let selector = HostSelector::parse(&ctx.target.on, &ctx.target.wave)?;
     let (hive_label, git_rev, concurrency, jobs) =
@@ -214,6 +209,7 @@ pub async fn run_status(
     )?);
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut tasks = JoinSet::new();
+    let run_checks = args.checks;
 
     for job in jobs {
         let ssh = Arc::clone(&ssh);
@@ -221,7 +217,7 @@ pub async fn run_status(
         let events = ctx.events.clone();
         tasks.spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore not closed");
-            probe_one_host(&ssh, job, &events).await
+            probe_one_host(&ssh, job, run_checks, &events).await
         });
     }
 
@@ -297,7 +293,12 @@ async fn collect_status_jobs(
     Ok(("all-hives".to_string(), "multi".to_string(), max_concurrency, jobs))
 }
 
-async fn probe_one_host(ssh: &SshClient, job: ProbeJob, events: &EventSender) -> bool {
+async fn probe_one_host(
+    ssh: &SshClient,
+    job: ProbeJob,
+    run_checks: bool,
+    events: &EventSender,
+) -> bool {
     events.emit(PlutoEvent::HostPhase {
         host: job.display_name.clone(),
         phase: HostPhase::Running,
@@ -324,12 +325,39 @@ async fn probe_one_host(ssh: &SshClient, job: ProbeJob, events: &EventSender) ->
                 host: job.display_name.clone(),
                 status: Box::new(report),
             });
+
+            if !run_checks || job.meta.checks.is_empty() {
+                events.emit(PlutoEvent::HostPhase {
+                    host: job.display_name,
+                    phase: HostPhase::Done,
+                    detail: None,
+                });
+                return true;
+            }
+
             events.emit(PlutoEvent::HostPhase {
-                host: job.display_name,
-                phase: HostPhase::Done,
-                detail: None,
+                host: job.display_name.clone(),
+                phase: HostPhase::Checking,
+                detail: Some(format!("{} check(s)", job.meta.checks.len())),
             });
-            true
+            let outcomes =
+                checks::run_custom_checks(ssh, &job.target, &job.meta.checks, events).await;
+            let failed_count = outcomes.iter().filter(|c| !c.passed).count();
+            if failed_count > 0 {
+                events.emit(PlutoEvent::HostPhase {
+                    host: job.display_name,
+                    phase: HostPhase::Failed,
+                    detail: Some(format!("{failed_count}/{} checks failed", outcomes.len())),
+                });
+                false
+            } else {
+                events.emit(PlutoEvent::HostPhase {
+                    host: job.display_name,
+                    phase: HostPhase::Done,
+                    detail: None,
+                });
+                true
+            }
         }
         Ok(out) => {
             let msg = if out.stderr.trim().is_empty() {
