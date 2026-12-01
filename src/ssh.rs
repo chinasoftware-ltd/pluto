@@ -12,7 +12,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::config::NodeMeta;
-use crate::error::SshError;
+use crate::error::{BuildError, SshError};
 use crate::error::ssh::{ControlDirSnafu, IoSnafu, SpawnSnafu};
 use crate::events::{EventSender, LogStream, PlutoEvent};
 
@@ -49,6 +49,76 @@ impl SshTarget {
             _ => self.host.clone(),
         }
     }
+
+    /// Formats the `ssh-ng://` store URI for `nix copy`.
+    pub fn ssh_ng_uri(&self) -> String {
+        format!("ssh-ng://{}", self.destination())
+    }
+
+    /// Formats SSH options suitable for `NIX_SSHOPTS` (space-separated, as Nix tokenizes on whitespace).
+    pub fn nix_ssh_opts(&self, control_dir: Option<&Path>) -> String {
+        let mut opts = ssh_option_args(self, SshMode::Multiplexed, control_dir);
+        if let Some(jump) = &self.proxy_jump
+            && !jump.is_empty()
+        {
+            opts.push("-J".to_string());
+            opts.push(jump.clone());
+        }
+        opts.extend(self.ssh_opts.iter().cloned());
+        opts.join(" ")
+    }
+}
+
+/// Parses an `ssh://` or `ssh-ng://` builder URI into an `SshTarget`.
+pub fn parse_ssh_uri(uri: &str) -> Result<SshTarget, BuildError> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("ssh-ng://")
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .ok_or_else(|| BuildError::InvalidBuilderUri {
+            uri: uri.to_string(),
+        })?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return Err(BuildError::InvalidBuilderUri {
+            uri: uri.to_string(),
+        });
+    }
+
+    let (user, authority) = match host_port.split_once('@') {
+        Some((u, a)) if !u.is_empty() && !a.is_empty() => (Some(u.to_string()), a),
+        Some(_) => {
+            return Err(BuildError::InvalidBuilderUri {
+                uri: uri.to_string(),
+            });
+        }
+        None => (None, host_port),
+    };
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !h.contains(']') => {
+            let parsed = p.parse::<u16>().map_err(|_| BuildError::InvalidBuilderUri {
+                uri: uri.to_string(),
+            })?;
+            (h.to_string(), parsed)
+        }
+        _ => (authority.trim_matches(['[', ']']).to_string(), 22),
+    };
+
+    if host.is_empty() {
+        return Err(BuildError::InvalidBuilderUri {
+            uri: uri.to_string(),
+        });
+    }
+
+    Ok(SshTarget {
+        name: host.clone(),
+        host,
+        user,
+        port,
+        proxy_jump: None,
+        ssh_opts: Vec::new(),
+    })
 }
 
 /// Connection mode for an SSH invocation.
@@ -109,6 +179,11 @@ impl SshClient {
             events,
             hosts: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns the path of the ControlMaster socket directory.
+    pub fn control_dir(&self) -> &Path {
+        &self.control_dir
     }
 
     /// Runs a remote command according to `opts`.
@@ -358,6 +433,27 @@ pub fn build_ssh_args(
     control_dir: Option<&Path>,
     remote_cmd: &str,
 ) -> Vec<String> {
+    let mut args = ssh_option_args(target, mode, control_dir);
+
+    if let Some(jump) = &target.proxy_jump
+        && !jump.is_empty()
+    {
+        args.push("-J".to_string());
+        args.push(jump.clone());
+    }
+    args.extend(target.ssh_opts.iter().cloned());
+
+    args.push("--".to_string());
+    args.push(target.destination());
+    args.push(remote_cmd.to_string());
+    args
+}
+
+fn ssh_option_args(
+    target: &SshTarget,
+    mode: SshMode,
+    control_dir: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         target.port.to_string(),
@@ -395,17 +491,6 @@ pub fn build_ssh_args(
         }
     }
 
-    if let Some(jump) = &target.proxy_jump
-        && !jump.is_empty()
-    {
-        args.push("-J".to_string());
-        args.push(jump.clone());
-    }
-    args.extend(target.ssh_opts.iter().cloned());
-
-    args.push("--".to_string());
-    args.push(target.destination());
-    args.push(remote_cmd.to_string());
     args
 }
 
@@ -531,5 +616,36 @@ mod tests {
             wrap_privileged_cmd("rm -f /run/pluto.lock", false),
             "sudo -n -- sh -c 'rm -f /run/pluto.lock'"
         );
+    }
+
+    #[test]
+    fn formats_nix_ssh_opts_and_parses_ssh_uris() {
+        let target = SshTarget {
+            name: "vm-01".to_string(),
+            host: "10.100.0.241".to_string(),
+            user: Some("ops".to_string()),
+            port: 2222,
+            proxy_jump: Some("root@jump.internal".to_string()),
+            ssh_opts: vec!["-o".to_string(), "StrictHostKeyChecking=accept-new".to_string()],
+        };
+        assert_eq!(target.ssh_ng_uri(), "ssh-ng://ops@10.100.0.241");
+        let opts = target.nix_ssh_opts(Some(Path::new("/tmp/pluto-ctrl")));
+        assert!(opts.contains("-p 2222"));
+        assert!(opts.contains("-J root@jump.internal"));
+        assert!(opts.contains("StrictHostKeyChecking=accept-new"));
+        assert!(opts.contains("ControlPath=/tmp/pluto-ctrl/%C"));
+
+        let parsed = parse_ssh_uri("ssh://builder@build.internal:2202").unwrap();
+        assert_eq!(parsed.user.as_deref(), Some("builder"));
+        assert_eq!(parsed.host, "build.internal");
+        assert_eq!(parsed.port, 2202);
+
+        let parsed_ng = parse_ssh_uri("ssh-ng://build.internal").unwrap();
+        assert_eq!(parsed_ng.user, None);
+        assert_eq!(parsed_ng.host, "build.internal");
+        assert_eq!(parsed_ng.port, 22);
+
+        assert!(parse_ssh_uri("https://example.com").is_err());
+        assert!(parse_ssh_uri("ssh://").is_err());
     }
 }

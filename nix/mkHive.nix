@@ -12,16 +12,30 @@ let
   nodeNixpkgs = rawMeta.nodeNixpkgs or { };
 
   rawBuilder = rawMeta.builder or null;
+  isValidBuilderEntry = b:
+    builtins.isString b
+    || (
+      builtins.isAttrs b
+      && b ? uri
+      && builtins.isString b.uri
+      && (!(b ? proxyJump) || b.proxyJump == null || builtins.isString b.proxyJump)
+      && (!(b ? sshOpts) || (builtins.isList b.sshOpts && builtins.all builtins.isString b.sshOpts))
+    );
+
   isValidBuilder =
     rawBuilder == null
-    || builtins.isString rawBuilder
-    || (builtins.isAttrs rawBuilder && builtins.all builtins.isString (builtins.attrValues rawBuilder));
+    || isValidBuilderEntry rawBuilder
+    || (
+      builtins.isAttrs rawBuilder
+      && !(rawBuilder ? uri)
+      && builtins.all isValidBuilderEntry (builtins.attrValues rawBuilder)
+    );
 
   validatedBuilder =
     if isValidBuilder then
       rawBuilder
     else
-      throw "pluto.lib.mkHive: meta.builder must be null, a string, or an attrset mapping system names to builder URIs";
+      throw "pluto.lib.mkHive: meta.builder must be null, a string, { uri, proxyJump?, sshOpts? }, or an attrset mapping system names to those";
 
   hiveMeta = {
     name = rawMeta.name or "default";

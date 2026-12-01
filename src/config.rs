@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{
-    CanonicalizeSnafu, ConfigError, ParseTomlSnafu, ReadFileSnafu,
+    BuildError, CanonicalizeSnafu, ConfigError, ParseTomlSnafu, ReadFileSnafu,
 };
+use crate::ssh::{SshTarget, parse_ssh_uri};
 
 /// Engineer-local settings loaded from `~/.config/pluto/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -264,23 +265,73 @@ pub struct HiveMeta {
     pub rollout: RolloutConfig,
 }
 
-/// Remote builder specification supporting a single URI or per-system URIs.
+/// Detailed builder target with optional jump host and SSH flags.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DetailedBuilderSpec {
+    pub uri: String,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub ssh_opts: Vec<String>,
+}
+
+/// Single builder target specification supporting a plain URI or SSH options.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BuilderSpec {
+    Uri(String),
+    Detailed(DetailedBuilderSpec),
+}
+
+impl BuilderSpec {
+    /// Returns the builder SSH URI string.
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::Uri(uri) => uri.as_str(),
+            Self::Detailed(d) => d.uri.as_str(),
+        }
+    }
+
+    /// Returns the optional proxy jump host configured for this builder.
+    pub fn proxy_jump(&self) -> Option<&str> {
+        match self {
+            Self::Uri(_) => None,
+            Self::Detailed(d) => d.proxy_jump.as_deref(),
+        }
+    }
+
+    /// Returns extra SSH options configured for this builder.
+    pub fn ssh_opts(&self) -> &[String] {
+        match self {
+            Self::Uri(_) => &[],
+            Self::Detailed(d) => d.ssh_opts.as_slice(),
+        }
+    }
+
+    /// Converts this builder spec into a full `SshTarget`.
+    pub fn to_ssh_target(&self) -> Result<SshTarget, BuildError> {
+        let mut target = parse_ssh_uri(self.uri())?;
+        target.proxy_jump = self.proxy_jump().map(ToOwned::to_owned);
+        target.ssh_opts = self.ssh_opts().to_vec();
+        Ok(target)
+    }
+}
+
+/// Remote builder specification supporting a single spec or per-system specs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BuilderConfig {
-    Single(String),
-    BySystem(BTreeMap<String, String>),
+    Single(BuilderSpec),
+    BySystem(BTreeMap<String, BuilderSpec>),
 }
 
 impl BuilderConfig {
-    /// Returns the builder SSH URI for `system`, falling back to `"default"` if mapped.
-    pub fn for_system(&self, system: &str) -> Option<&str> {
+    /// Returns the builder spec for `system`, falling back to `"default"` if mapped.
+    pub fn for_system(&self, system: &str) -> Option<&BuilderSpec> {
         match self {
-            Self::Single(uri) => Some(uri.as_str()),
-            Self::BySystem(map) => map
-                .get(system)
-                .or_else(|| map.get("default"))
-                .map(String::as_str),
+            Self::Single(spec) => Some(spec),
+            Self::BySystem(map) => map.get(system).or_else(|| map.get("default")),
         }
     }
 }
@@ -487,7 +538,11 @@ office = "/opt/hives/office-local"
         )
         .unwrap();
         assert_eq!(
-            single.builder.as_ref().and_then(|b| b.for_system("x86_64-linux")),
+            single
+                .builder
+                .as_ref()
+                .and_then(|b| b.for_system("x86_64-linux"))
+                .map(BuilderSpec::uri),
             Some("ssh://builder.vpn.internal")
         );
 
@@ -508,8 +563,57 @@ office = "/opt/hives/office-local"
         )
         .unwrap();
         let builder = per_sys.builder.as_ref().unwrap();
-        assert_eq!(builder.for_system("x86_64-linux"), Some("ssh://x86.internal"));
-        assert_eq!(builder.for_system("aarch64-linux"), Some("ssh://fallback.internal"));
+        assert_eq!(
+            builder.for_system("x86_64-linux").map(BuilderSpec::uri),
+            Some("ssh://x86.internal")
+        );
+        assert_eq!(
+            builder.for_system("aarch64-linux").map(BuilderSpec::uri),
+            Some("ssh://fallback.internal")
+        );
+
+        let detailed: HiveMeta = serde_json::from_str(
+            r#"{
+                "name": "detailed",
+                "builder": {
+                    "uri": "ssh://root@10.100.0.240",
+                    "proxyJump": "root@jump.example.com",
+                    "sshOpts": ["-o", "StrictHostKeyChecking=accept-new"]
+                },
+                "attic": null,
+                "rollout": { "concurrency": 4, "canaryMaxFailures": 0, "waveMaxFailures": 1 }
+            }"#,
+        )
+        .unwrap();
+        let spec = detailed
+            .builder
+            .as_ref()
+            .and_then(|b| b.for_system("x86_64-linux"))
+            .unwrap();
+        let target = spec.to_ssh_target().unwrap();
+        assert_eq!(target.proxy_jump.as_deref(), Some("root@jump.example.com"));
+        assert_eq!(target.ssh_opts, vec!["-o", "StrictHostKeyChecking=accept-new"]);
+
+        let detailed_by_sys: HiveMeta = serde_json::from_str(
+            r#"{
+                "name": "detailed-sys",
+                "builder": {
+                    "x86_64-linux": {
+                        "uri": "ssh://root@10.100.0.240",
+                        "proxyJump": "root@jump.example.com"
+                    }
+                },
+                "attic": null,
+                "rollout": { "concurrency": 4, "canaryMaxFailures": 0, "waveMaxFailures": 1 }
+            }"#,
+        )
+        .unwrap();
+        let sys_spec = detailed_by_sys
+            .builder
+            .as_ref()
+            .and_then(|b| b.for_system("x86_64-linux"))
+            .unwrap();
+        assert_eq!(sys_spec.proxy_jump(), Some("root@jump.example.com"));
     }
 
     #[test]
