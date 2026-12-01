@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::activate::{self, ActivateRequest, ActivateStatus};
 use crate::build::{self, BuildContext, BuildMode, BuildPlanItem};
-use crate::cli::ApplyArgs;
+use crate::cli::{ApplyArgs, OutputMode};
 use crate::config::{HiveMeta, NodeMeta};
 use crate::error::{ActivateError, EvalError, PlutoError};
 use crate::events::{DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent};
@@ -16,6 +17,9 @@ use crate::eval::{EvalOptions, EvaluatedHost};
 use crate::ops::{OpsContext, resolve_git_rev};
 use crate::selector::HostSelector;
 use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget};
+use crate::wave::{
+    self, HostWaveOutcome, WavePolicy, WaveRunOutcome, WaveRunnerConfig,
+};
 
 /// Runs `pluto apply` with full-eval, build-all barrier, transfer, and magic rollback.
 pub async fn run_apply(
@@ -173,31 +177,12 @@ pub async fn run_apply(
         args,
         lock_info: &lock_info,
         run_id: ctx.run_id,
-        concurrency,
         events: &ctx.events,
+        interactive_pause_tty: std::io::stdin().is_terminal()
+            && ctx.target.effective_output() != OutputMode::Json,
     };
-    let (failures, lock_err) = execute_activations(&batch).await;
-
-    if let Some(err) = lock_err
-        && failures == 1
-    {
-        ctx.events.emit(PlutoEvent::RunFinished {
-            exit_code: 3,
-            duration_ms: started.elapsed().as_millis() as u64,
-        });
-        return Err(err.into());
-    }
-
-    let exit_code = if failures == 0 { 0 } else { 1 };
-    ctx.events.emit(PlutoEvent::RunFinished {
-        exit_code,
-        duration_ms: started.elapsed().as_millis() as u64,
-    });
-
-    if failures > 0 {
-        return Err(PlutoError::HostFailures { count: failures });
-    }
-    Ok(())
+    let outcome = execute_activations(&batch).await;
+    finish_apply_outcome(outcome, &ctx.events, started)
 }
 
 async fn filter_unchanged_hosts(
@@ -354,74 +339,158 @@ struct ActivationBatch<'a> {
     args: &'a ApplyArgs,
     lock_info: &'a LockInfo,
     run_id: &'a str,
-    concurrency: usize,
     events: &'a EventSender,
+    interactive_pause_tty: bool,
 }
 
-async fn execute_activations(batch: &ActivationBatch<'_>) -> (usize, Option<ActivateError>) {
-    let sem = Arc::new(Semaphore::new(batch.concurrency.max(1)));
-    let mut tasks = JoinSet::new();
+async fn execute_activations(batch: &ActivationBatch<'_>) -> WaveRunOutcome {
+    let policy = WavePolicy::from_rollout(&batch.hive_meta.rollout, batch.args);
+    let node_meta = batch.node_meta;
+    let waves = wave::partition_waves(
+        batch.plan_items.to_vec(),
+        &policy,
+        |item| item.host.as_str(),
+        |item| node_meta[&item.host].wave,
+    );
 
-    for item in batch.plan_items.iter().cloned() {
-        let meta = batch.node_meta[&item.host].clone();
-        let hive_meta = batch.hive_meta.clone();
-        let ssh = Arc::clone(batch.ssh);
-        let sem = Arc::clone(&sem);
-        let events = batch.events.clone();
-        let lock_info = batch.lock_info.clone();
-        let run_id = batch.run_id.to_string();
-        let action = batch.args.action;
-        let no_rollback = batch.args.no_rollback;
+    let shutdown = Arc::new(Notify::new());
+    let sig_handle = spawn_sigint_handler(Arc::clone(&shutdown));
 
-        tasks.spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore not closed");
-            if let Err(err) =
-                build::transfer_closure(item.mode, &hive_meta, &ssh, &item, &events).await
-            {
-                events.emit(PlutoEvent::HostPhase {
-                    host: item.host.clone(),
-                    phase: HostPhase::Failed,
-                    detail: Some(err.to_string()),
-                });
-                return Err(ActivateError::ActivationFailed {
-                    host: item.host,
-                    detail: err.to_string(),
-                });
+    let hive_meta = Arc::new(batch.hive_meta.clone());
+    let node_map = Arc::new(batch.node_meta.clone());
+    let ssh = Arc::clone(batch.ssh);
+    let events = batch.events.clone();
+    let lock_info = batch.lock_info.clone();
+    let run_id = batch.run_id.to_string();
+    let action = batch.args.action;
+    let no_rollback = batch.args.no_rollback;
+
+    let outcome = wave::run_waves(
+        waves,
+        WaveRunnerConfig {
+            policy,
+            events: batch.events.clone(),
+            control_rx: None,
+            shutdown,
+            interactive_pause_tty: batch.interactive_pause_tty,
+        },
+        move |item| {
+            let meta = node_map[&item.host].clone();
+            let hive_meta = Arc::clone(&hive_meta);
+            let ssh = Arc::clone(&ssh);
+            let events = events.clone();
+            let lock_info = lock_info.clone();
+            let run_id = run_id.clone();
+
+            async move {
+                if let Err(err) =
+                    build::transfer_closure(item.mode, &hive_meta, &ssh, &item, &events).await
+                {
+                    events.emit(PlutoEvent::HostPhase {
+                        host: item.host.clone(),
+                        phase: HostPhase::Failed,
+                        detail: Some(err.to_string()),
+                    });
+                    return HostWaveOutcome::Failed;
+                }
+
+                let req = ActivateRequest {
+                    host_name: item.host,
+                    target: item.target,
+                    new_system: item.out_path,
+                    action,
+                    rollback_cfg: meta.magic_rollback,
+                    no_rollback,
+                    watch_units: meta.watch_units,
+                    checks: meta.checks,
+                    lock_info,
+                    run_id,
+                };
+                match activate::activate_host(&ssh, &req, &events).await {
+                    Ok(res) if res.status == ActivateStatus::Committed => HostWaveOutcome::Ok,
+                    Ok(_) => HostWaveOutcome::RolledBack,
+                    Err(err @ ActivateError::LockHeld { .. }) => HostWaveOutcome::LockHeld(err),
+                    Err(_) => HostWaveOutcome::Failed,
+                }
             }
+        },
+    )
+    .await;
 
-            let req = ActivateRequest {
-                host_name: item.host,
-                target: item.target,
-                new_system: item.out_path,
-                action,
-                rollback_cfg: meta.magic_rollback,
-                no_rollback,
-                watch_units: meta.watch_units,
-                checks: meta.checks,
-                lock_info,
-                run_id,
-            };
-            activate::activate_host(&ssh, &req, &events).await
+    sig_handle.abort();
+    outcome
+}
+
+fn spawn_sigint_handler(shutdown: Arc<Notify>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!(
+                "Ctrl-C received: finishing in-flight hosts safely, press Ctrl-C again to force exit"
+            );
+            shutdown.notify_waiters();
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    })
+}
+
+fn finish_apply_outcome(
+    outcome: WaveRunOutcome,
+    events: &EventSender,
+    started: Instant,
+) -> Result<(), PlutoError> {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if outcome.interrupted {
+        events.emit(PlutoEvent::RunFinished {
+            exit_code: 130,
+            duration_ms,
+        });
+        return Err(PlutoError::Interrupted);
+    }
+
+    if let Some(err) = outcome.lock_err
+        && outcome.failed == 1
+        && outcome.rolled_back == 0
+        && outcome.circuit_breaker_tripped.is_none()
+    {
+        events.emit(PlutoEvent::RunFinished {
+            exit_code: 3,
+            duration_ms,
+        });
+        return Err(err.into());
+    }
+
+    if let Some((wave, failures, rolled_back)) = outcome.circuit_breaker_tripped {
+        events.emit(PlutoEvent::RunFinished {
+            exit_code: 1,
+            duration_ms,
+        });
+        return Err(PlutoError::CircuitBreakerTripped {
+            wave,
+            failures,
+            rolled_back,
         });
     }
 
-    let mut failures = 0usize;
-    let mut lock_err = None;
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(Ok(outcome)) if outcome.status == ActivateStatus::Committed => {}
-            Ok(Ok(_)) => failures += 1,
-            Ok(Err(err @ ActivateError::LockHeld { .. })) => {
-                failures += 1;
-                if lock_err.is_none() {
-                    lock_err = Some(err);
-                }
-            }
-            Ok(Err(_)) | Err(_) => failures += 1,
-        }
+    if outcome.aborted {
+        events.emit(PlutoEvent::RunFinished {
+            exit_code: 1,
+            duration_ms,
+        });
+        return Err(PlutoError::Aborted);
     }
 
-    (failures, lock_err)
+    let total_bad = outcome.failed + outcome.rolled_back;
+    let exit_code = if total_bad == 0 { 0 } else { 1 };
+    events.emit(PlutoEvent::RunFinished {
+        exit_code,
+        duration_ms,
+    });
+    if total_bad > 0 {
+        return Err(PlutoError::HostFailures { count: total_bad });
+    }
+    Ok(())
 }
 
 pub(crate) fn current_engineer() -> String {
