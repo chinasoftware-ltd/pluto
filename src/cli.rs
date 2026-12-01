@@ -1,0 +1,349 @@
+use std::io::IsTerminal;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Top-level CLI arguments for Pluto.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "pluto", about = "NixOS fleet deployment tool for multi-repo hives")]
+pub struct Cli {
+    #[command(flatten)]
+    pub target: TargetArgs,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Global targeting and execution mode flags shared across subcommands.
+#[derive(Debug, Clone, Default, Args)]
+pub struct TargetArgs {
+    #[arg(long, global = true, value_name = "SPEC")]
+    pub on: Vec<String>,
+
+    #[arg(long, global = true, value_delimiter = ',', value_name = "N")]
+    pub wave: Vec<i32>,
+
+    #[arg(short = 'H', long, global = true, value_name = "NAME|PATH")]
+    pub hive: Option<String>,
+
+    #[arg(long, global = true)]
+    pub local: bool,
+
+    #[arg(long, global = true)]
+    pub direct: bool,
+
+    #[arg(long, global = true)]
+    pub build_on_target: bool,
+
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    pub output: Option<OutputMode>,
+
+    #[arg(long, global = true)]
+    pub no_color: bool,
+
+    #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+impl TargetArgs {
+    /// Resolves the output mode using stdout TTY detection when `--output` is omitted.
+    pub fn effective_output(&self) -> OutputMode {
+        if let Some(mode) = self.output {
+            return mode;
+        }
+        if std::io::stdout().is_terminal() {
+            OutputMode::Tui
+        } else {
+            OutputMode::Plain
+        }
+    }
+}
+
+/// Output format for Pluto subcommands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputMode {
+    Tui,
+    Plain,
+    Json,
+}
+
+/// Subcommands supported by Pluto.
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Inspect planned changes without mutating targets.
+    Plan(PlanArgs),
+    /// Roll out configuration changes across waves.
+    Apply(ApplyArgs),
+    /// Roll hosts back to a previous generation.
+    Rollback(RollbackArgs),
+    /// Run a command across hosts.
+    Exec(ExecArgs),
+    /// Check fleet health, generations, and locks.
+    Status(StatusArgs),
+    /// Inspect or clear host deployment locks.
+    Locks(LocksArgs),
+    /// Replay a saved run log in the TUI.
+    Replay(ReplayArgs),
+}
+
+/// Arguments for `pluto plan`.
+#[derive(Debug, Clone, Args)]
+pub struct PlanArgs {
+    #[arg(long)]
+    pub check: bool,
+
+    #[arg(long)]
+    pub eval_only: bool,
+
+    #[arg(long)]
+    pub full_diff: bool,
+}
+
+/// Arguments for `pluto apply`.
+#[derive(Debug, Clone, Args)]
+pub struct ApplyArgs {
+    #[arg(long, value_enum, default_value_t = ApplyAction::Switch)]
+    pub action: ApplyAction,
+
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+
+    #[arg(long)]
+    pub canary: Option<usize>,
+
+    #[arg(long)]
+    pub batch_size: Option<usize>,
+
+    #[arg(long)]
+    pub max_failures: Option<usize>,
+
+    #[arg(long)]
+    pub pause_between_waves: bool,
+
+    #[arg(long)]
+    pub force: bool,
+
+    #[arg(long)]
+    pub no_rollback: bool,
+
+    #[arg(long)]
+    pub fail_fast: bool,
+}
+
+/// NixOS activation action performed during `pluto apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ApplyAction {
+    Switch,
+    Test,
+    Boot,
+}
+
+/// Arguments for `pluto rollback`.
+#[derive(Debug, Clone, Args)]
+pub struct RollbackArgs {
+    #[arg(long)]
+    pub generation: Option<u64>,
+
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+}
+
+/// Arguments for `pluto exec`.
+#[derive(Debug, Clone, Args)]
+pub struct ExecArgs {
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+
+    #[arg(long)]
+    pub timeout: Option<u64>,
+
+    #[arg(long)]
+    pub sudo: bool,
+
+    #[arg(required = true, last = true)]
+    pub command: Vec<String>,
+}
+
+/// Arguments for `pluto status`.
+#[derive(Debug, Clone, Args)]
+pub struct StatusArgs {
+    #[arg(long)]
+    pub checks: bool,
+
+    #[arg(long)]
+    pub all_hives: bool,
+}
+
+/// Arguments for `pluto locks`.
+#[derive(Debug, Clone, Args)]
+pub struct LocksArgs {
+    #[command(subcommand)]
+    pub action: Option<LocksAction>,
+
+    #[arg(long, value_name = "DUR")]
+    pub stale_after: Option<String>,
+}
+
+/// Subcommands for `pluto locks`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum LocksAction {
+    List,
+    Unlock {
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// Arguments for `pluto replay`.
+#[derive(Debug, Clone, Args)]
+pub struct ReplayArgs {
+    pub run: String,
+
+    #[arg(long, value_enum, default_value_t = ReplaySpeed::Realtime)]
+    pub speed: ReplaySpeed,
+}
+
+/// Playback speed for `pluto replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReplaySpeed {
+    #[value(name = "1x")]
+    Realtime,
+    Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plan_with_selectors_and_hive() {
+        let cli = Cli::try_parse_from([
+            "pluto",
+            "plan",
+            "--hive",
+            "./tests/fixtures/hive",
+            "--on",
+            "@canary,!raspi-01",
+            "--wave",
+            "0,1",
+            "--eval-only",
+            "--full-diff",
+            "--check",
+            "--output",
+            "json",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.target.hive.as_deref(), Some("./tests/fixtures/hive"));
+        assert_eq!(cli.target.on, vec!["@canary,!raspi-01"]);
+        assert_eq!(cli.target.wave, vec![0, 1]);
+        assert_eq!(cli.target.output, Some(OutputMode::Json));
+
+        match cli.command {
+            Command::Plan(args) => {
+                assert!(args.eval_only);
+                assert!(args.full_diff);
+                assert!(args.check);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_apply_flags() {
+        let cli = Cli::try_parse_from([
+            "pluto",
+            "apply",
+            "--action",
+            "test",
+            "--concurrency",
+            "8",
+            "--canary",
+            "2",
+            "--batch-size",
+            "10",
+            "--max-failures",
+            "1",
+            "--pause-between-waves",
+            "--force",
+            "--no-rollback",
+            "--fail-fast",
+            "--local",
+            "--direct",
+            "--build-on-target",
+        ])
+        .unwrap();
+
+        assert!(cli.target.local);
+        assert!(cli.target.direct);
+        assert!(cli.target.build_on_target);
+
+        match cli.command {
+            Command::Apply(args) => {
+                assert_eq!(args.action, ApplyAction::Test);
+                assert_eq!(args.concurrency, Some(8));
+                assert_eq!(args.canary, Some(2));
+                assert_eq!(args.batch_size, Some(10));
+                assert_eq!(args.max_failures, Some(1));
+                assert!(args.pause_between_waves);
+                assert!(args.force);
+                assert!(args.no_rollback);
+                assert!(args.fail_fast);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_rollback_exec_status_locks_and_replay() {
+        let rb = Cli::try_parse_from(["pluto", "rollback", "--generation", "42", "--concurrency", "4"])
+            .unwrap();
+        assert!(matches!(
+            rb.command,
+            Command::Rollback(RollbackArgs {
+                generation: Some(42),
+                concurrency: Some(4)
+            })
+        ));
+
+        let ex = Cli::try_parse_from([
+            "pluto", "exec", "--sudo", "--timeout", "30", "--", "systemctl", "status",
+        ])
+        .unwrap();
+        match ex.command {
+            Command::Exec(args) => {
+                assert!(args.sudo);
+                assert_eq!(args.timeout, Some(30));
+                assert_eq!(args.command, vec!["systemctl", "status"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let st = Cli::try_parse_from(["pluto", "status", "--checks", "--all-hives"]).unwrap();
+        assert!(matches!(
+            st.command,
+            Command::Status(StatusArgs {
+                checks: true,
+                all_hives: true
+            })
+        ));
+
+        let lk = Cli::try_parse_from(["pluto", "locks", "--stale-after", "1h", "unlock", "--force"])
+            .unwrap();
+        assert!(matches!(
+            lk.command,
+            Command::Locks(LocksArgs {
+                action: Some(LocksAction::Unlock { force: true }),
+                stale_after: Some(_),
+            })
+        ));
+
+        let rp = Cli::try_parse_from(["pluto", "replay", "run-123", "--speed", "instant"]).unwrap();
+        match rp.command {
+            Command::Replay(args) => {
+                assert_eq!(args.run, "run-123");
+                assert_eq!(args.speed, ReplaySpeed::Instant);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
