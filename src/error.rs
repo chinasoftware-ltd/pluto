@@ -33,6 +33,21 @@ pub enum PlutoError {
     #[snafu(display("{count} host(s) failed"))]
     HostFailures { count: usize },
 
+    #[snafu(display("{count} host(s) have pending changes"))]
+    DriftDetected { count: usize },
+
+    #[snafu(display(
+        "circuit breaker tripped on wave {wave} ({failures} failed, {rolled_back} rolled back)"
+    ))]
+    CircuitBreakerTripped {
+        wave: i32,
+        failures: usize,
+        rolled_back: usize,
+    },
+
+    #[snafu(display("deployment aborted by operator"))]
+    Aborted,
+
     #[snafu(display("interrupted"))]
     Interrupted,
 
@@ -47,11 +62,16 @@ impl PlutoError {
             Self::Config { .. }
             | Self::Selector { .. }
             | Self::Eval { .. }
+            | Self::DriftDetected { .. }
             | Self::UnimplementedCommand { .. } => 2,
             Self::Ops { source } => source.exit_code(),
             Self::Build { source } => source.exit_code(),
             Self::Activate { source } => source.exit_code(),
-            Self::Ssh { .. } | Self::Event { .. } | Self::HostFailures { .. } => 1,
+            Self::Ssh { .. }
+            | Self::Event { .. }
+            | Self::HostFailures { .. }
+            | Self::CircuitBreakerTripped { .. }
+            | Self::Aborted => 1,
             Self::Interrupted => 130,
         }
     }
@@ -368,5 +388,48 @@ impl ActivateError {
 impl From<SshError> for ActivateError {
     fn from(source: SshError) -> Self {
         Self::Ssh { source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_errors_to_documented_exit_codes() {
+        assert_eq!(PlutoError::HostFailures { count: 2 }.exit_code(), 1);
+        assert_eq!(
+            PlutoError::CircuitBreakerTripped {
+                wave: 0,
+                failures: 1,
+                rolled_back: 1,
+            }
+            .exit_code(),
+            1
+        );
+        assert_eq!(PlutoError::Aborted.exit_code(), 1);
+        assert_eq!(PlutoError::DriftDetected { count: 3 }.exit_code(), 2);
+        assert_eq!(PlutoError::Eval { source: EvalError::MissingHostName }.exit_code(), 2);
+        assert_eq!(
+            PlutoError::Activate {
+                source: ActivateError::LockHeld {
+                    host: "h1".into(),
+                    holder: "alice".into(),
+                }
+            }
+            .exit_code(),
+            3
+        );
+        assert_eq!(
+            PlutoError::Ops {
+                source: OpsError::LockHeld {
+                    host: "h1".into(),
+                    holder: "alice".into(),
+                }
+            }
+            .exit_code(),
+            3
+        );
+        assert_eq!(PlutoError::Interrupted.exit_code(), 130);
     }
 }
