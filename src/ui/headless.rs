@@ -1,0 +1,351 @@
+use std::fmt::Write;
+
+use tokio::task::JoinHandle;
+use tracing::warn;
+
+use crate::cli::OutputMode;
+use crate::events::{
+    AppState, DeployMode, EventEnvelope, EventReceiver, HostPhase, HostView, LogStream,
+    PlutoEvent, RunRecorder,
+};
+
+/// Spawns the event consumer task that records, reduces, and renders run events.
+pub fn run_event_consumer(
+    mut rx: EventReceiver,
+    mode: OutputMode,
+    no_color: bool,
+    mut recorder: Option<RunRecorder>,
+) -> JoinHandle<AppState> {
+    tokio::spawn(async move {
+        let mut state = AppState::default();
+        while let Some(env) = rx.recv().await {
+            if let Some(rec) = &mut recorder
+                && let Err(err) = rec.record(&env)
+            {
+                warn!("failed to write run log: {err}");
+            }
+            state.apply(&env);
+            render_streaming_event(&state, &env, mode, no_color);
+        }
+        state.dropped_logs = rx.dropped_logs();
+        state
+    })
+}
+
+fn render_streaming_event(state: &AppState, env: &EventEnvelope, mode: OutputMode, no_color: bool) {
+    if mode == OutputMode::Json {
+        if let Ok(line) = serde_json::to_string(env) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    match &env.event {
+        PlutoEvent::AuthTouchRequired { host, .. } => {
+            eprintln!("Touch auth required: {host}");
+        }
+        PlutoEvent::HostLog { host, stream, line } if state.mode == Some(DeployMode::Exec) => {
+            if *stream == LogStream::Stderr {
+                eprintln!("[{host}] {line}");
+            } else {
+                println!("[{host}] {line}");
+            }
+        }
+        PlutoEvent::HostPhase {
+            host,
+            phase: HostPhase::Failed,
+            detail,
+        } if state.mode == Some(DeployMode::Exec) => {
+            let reason = detail.as_deref().unwrap_or("failed");
+            eprintln!("[{host}] {reason}");
+        }
+        PlutoEvent::RunFinished { .. } => match state.mode {
+            Some(DeployMode::Status) => print!("{}", format_status_table(state, no_color)),
+            Some(DeployMode::Locks) => print!("{}", format_locks_table(state, no_color)),
+            Some(DeployMode::Exec) => print!("{}", format_exec_summary(state)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Formats a human-readable fleet status table from reduced `AppState`.
+pub fn format_status_table(state: &AppState, no_color: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Hive: {} ({} hosts)", state.hive, state.hosts.len());
+    if state.hosts.is_empty() {
+        let _ = writeln!(out, "No hosts matched the selector.");
+        return out;
+    }
+
+    let rows: Vec<[String; 8]> = state
+        .hosts
+        .values()
+        .map(|h| status_row(h, no_color))
+        .collect();
+    let headers = ["Host", "Latency", "Gen", "Age", "Rev", "Reboot", "Failed", "Lock / Error"];
+    render_table(&mut out, &headers, &rows);
+    out
+}
+
+fn status_row(host: &HostView, no_color: bool) -> [String; 8] {
+    let Some(st) = &host.status else {
+        return [
+            host.name.clone(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            host.detail.clone().unwrap_or_else(|| "pending".into()),
+        ];
+    };
+
+    if !st.reachable {
+        return [
+            host.name.clone(),
+            "err".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            st.error.clone().unwrap_or_else(|| "unreachable".into()),
+        ];
+    }
+
+    let latency = st
+        .latency_ms
+        .map(|ms| format!("{ms}ms"))
+        .unwrap_or_else(|| "-".into());
+    let generation = st
+        .generation
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "-".into());
+    let age = st
+        .generation_age_secs
+        .map(format_age)
+        .unwrap_or_else(|| "-".into());
+    let rev = st.git_rev.clone().unwrap_or_else(|| "-".into());
+    let reboot = match st.reboot_required {
+        Some(true) => colorize("yes", "33", no_color),
+        Some(false) => "no".into(),
+        None => "-".into(),
+    };
+    let failed = if st.failed_units.is_empty() {
+        "0".into()
+    } else {
+        let label = format!("{} ({})", st.failed_units.len(), st.failed_units.join(","));
+        colorize(&label, "31", no_color)
+    };
+    let note = st
+        .lock
+        .as_ref()
+        .map(|l| format!("locked by {} ({})", l.engineer, l.run_id))
+        .unwrap_or_else(|| "-".into());
+
+    [host.name.clone(), latency, generation, age, rev, reboot, failed, note]
+}
+
+/// Formats a human-readable host lock table from reduced `AppState`.
+pub fn format_locks_table(state: &AppState, no_color: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Hive: {} ({} hosts)", state.hive, state.hosts.len());
+    if state.hosts.is_empty() {
+        let _ = writeln!(out, "No hosts matched the selector.");
+        return out;
+    }
+
+    let mut rows = Vec::new();
+    for host in state.hosts.values() {
+        let status_label = match host.phase {
+            HostPhase::Failed => colorize("error", "31", no_color),
+            _ => host.detail.clone().unwrap_or_else(|| "unlocked".into()),
+        };
+        let (engineer, rev, run_id, since) = match &host.lock_holder {
+            Some(lock) => (
+                lock.engineer.clone(),
+                lock.git_rev.clone(),
+                lock.run_id.clone(),
+                lock.started_at.format("%Y-%m-%d %H:%M:%SZ").to_string(),
+            ),
+            None => ("-".into(), "-".into(), "-".into(), "-".into()),
+        };
+        let detail = if host.phase == HostPhase::Failed {
+            host.detail.clone().unwrap_or_else(|| "-".into())
+        } else {
+            host.logs
+                .back()
+                .map(|l| l.line.clone())
+                .unwrap_or_else(|| "-".into())
+        };
+        rows.push([
+            host.name.clone(),
+            status_label,
+            engineer,
+            rev,
+            run_id,
+            since,
+            detail,
+        ]);
+    }
+
+    let headers = ["Host", "State", "Engineer", "Rev", "Run ID", "Started", "Detail"];
+    render_table(&mut out, &headers, &rows);
+    out
+}
+
+fn format_exec_summary(state: &AppState) -> String {
+    let total = state.hosts.len();
+    let failed = state
+        .hosts
+        .values()
+        .filter(|h| h.phase == HostPhase::Failed)
+        .count();
+    let ok = total.saturating_sub(failed);
+    let ms = state.duration_ms.unwrap_or(0);
+    format!("Exec finished: {ok}/{total} ok, {failed} failed ({ms}ms)\n")
+}
+
+/// Formats a duration in seconds as a compact human-readable age string.
+pub fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn colorize(text: &str, ansi_code: &str, no_color: bool) -> String {
+    if no_color {
+        text.to_string()
+    } else {
+        format!("\x1b[{ansi_code}m{text}\x1b[0m")
+    }
+}
+
+fn render_table<const N: usize>(out: &mut String, headers: &[&str; N], rows: &[[String; N]]) {
+    let mut widths = [0usize; N];
+    for (idx, header) in headers.iter().enumerate() {
+        widths[idx] = header.len();
+    }
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(visible_len(cell));
+        }
+    }
+
+    write_row(out, &headers.map(str::to_string), &widths);
+    for row in rows {
+        write_row(out, row, &widths);
+    }
+}
+
+fn write_row<const N: usize>(out: &mut String, row: &[String; N], widths: &[usize; N]) {
+    for (idx, cell) in row.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("  ");
+        }
+        out.push_str(cell);
+        let pad = widths[idx].saturating_sub(visible_len(cell));
+        if idx + 1 < N {
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+    out.push('\n');
+}
+
+fn visible_len(s: &str) -> usize {
+    let mut len = 0usize;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for esc in chars.by_ref() {
+                if esc == 'm' {
+                    break;
+                }
+            }
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use crate::events::{HostStatusReport, LockInfo};
+
+    #[test]
+    fn formats_compact_ages() {
+        assert_eq!(format_age(45), "45s");
+        assert_eq!(format_age(125), "2m");
+        assert_eq!(format_age(7300), "2h");
+        assert_eq!(format_age(172_900), "2d");
+    }
+
+    #[test]
+    fn formats_status_and_locks_tables() {
+        let mut state = AppState {
+            hive: "office-edge".to_string(),
+            ..AppState::default()
+        };
+        let now = Utc::now();
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiscovered {
+                host: "nuc-01".to_string(),
+                wave: 0,
+                arch: "x86_64-linux".to_string(),
+                build_on_target: false,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostStatus {
+                host: "nuc-01".to_string(),
+                status: Box::new(HostStatusReport {
+                    reachable: true,
+                    latency_ms: Some(12),
+                    generation: Some(42),
+                    generation_age_secs: Some(7200),
+                    current_system: Some("/nix/store/sys".to_string()),
+                    git_rev: Some("a1b2c3d".to_string()),
+                    reboot_required: Some(true),
+                    failed_units: vec!["api.service".to_string()],
+                    lock: Some(LockInfo {
+                        engineer: "alice".to_string(),
+                        git_rev: "a1b2c3d".to_string(),
+                        run_id: "run-7".to_string(),
+                        started_at: now,
+                    }),
+                    error: None,
+                }),
+            },
+        });
+
+        let table = format_status_table(&state, true);
+        assert!(table.contains("Hive: office-edge (1 hosts)"));
+        assert!(table.contains("nuc-01"));
+        assert!(table.contains("12ms"));
+        assert!(table.contains("42"));
+        assert!(table.contains("2h"));
+        assert!(table.contains("a1b2c3d"));
+        assert!(table.contains("yes"));
+        assert!(table.contains("1 (api.service)"));
+        assert!(table.contains("locked by alice (run-7)"));
+
+        let lock_table = format_locks_table(&state, true);
+        assert!(lock_table.contains("alice"));
+        assert!(lock_table.contains("run-7"));
+    }
+}
