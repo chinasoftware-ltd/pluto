@@ -8,11 +8,11 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use pluto::cli::{Cli, Command, OutputMode, PlanArgs};
-use pluto::config::{HiveMeta, NodeMeta, UserConfig};
+use pluto::config::{BuilderSpec, HiveMeta, NodeMeta, UserConfig};
 use pluto::error::{PlutoError, SerializeJsonSnafu};
 use pluto::eval::NixEvaluator;
 use pluto::events::{EventBus, RunRecorder, generate_run_id};
-use pluto::ops::{OpsContext, exec, locks, status};
+use pluto::ops::{OpsContext, apply, exec, locks, rollback, status};
 use pluto::selector::HostSelector;
 use pluto::ui::run_event_consumer;
 
@@ -82,14 +82,14 @@ async fn run(cli: Cli) -> Result<(), PlutoError> {
         Command::Plan(_) => Err(PlutoError::UnimplementedCommand {
             command: "plan (full build/diff)",
         }),
-        Command::Status(_) | Command::Locks(_) | Command::Exec(_) => {
+        Command::Status(_)
+        | Command::Locks(_)
+        | Command::Exec(_)
+        | Command::Apply(_)
+        | Command::Rollback(_) => {
             let flake_ref = hive_ref.map(|h| h.flake_ref).unwrap_or_default();
             run_with_bus(&cli, &user_cfg, &flake_ref).await
         }
-        Command::Apply(_) => Err(PlutoError::UnimplementedCommand { command: "apply" }),
-        Command::Rollback(_) => Err(PlutoError::UnimplementedCommand {
-            command: "rollback",
-        }),
         Command::Replay(_) => Err(PlutoError::UnimplementedCommand { command: "replay" }),
     }
 }
@@ -125,6 +125,8 @@ async fn run_with_bus(
             Command::Status(args) => status::run_status(&ctx, flake_ref, args).await,
             Command::Locks(args) => locks::run_locks(&ctx, flake_ref, args).await,
             Command::Exec(args) => exec::run_exec(&ctx, flake_ref, args).await,
+            Command::Apply(args) => apply::run_apply(&ctx, flake_ref, args).await,
+            Command::Rollback(args) => rollback::run_rollback(&ctx, flake_ref, args).await,
             _ => unreachable!("handled by caller"),
         }
     };
@@ -194,7 +196,8 @@ fn resolve_build_mode<'a>(
     let builder = hive_meta
         .builder
         .as_ref()
-        .and_then(|b| b.for_system(&meta.system));
+        .and_then(|b| b.for_system(&meta.system))
+        .map(BuilderSpec::uri);
     ("remote-builder", builder)
 }
 

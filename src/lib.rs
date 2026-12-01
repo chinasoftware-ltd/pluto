@@ -1,3 +1,9 @@
+/// Remote host activation, magic rollback, and locking protocol.
+pub mod activate;
+/// Closure building, binary cache distribution, and build log fetching.
+pub mod build;
+/// Systemd baseline diffing, watchUnits soak, and custom health checks.
+pub mod checks;
 /// Command-line interface definitions and argument parsing.
 pub mod cli;
 /// User and hive configuration models and loaders.

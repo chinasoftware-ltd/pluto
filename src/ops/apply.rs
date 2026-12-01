@@ -1,0 +1,431 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::activate::{self, ActivateRequest, ActivateStatus};
+use crate::build::{self, BuildContext, BuildMode, BuildPlanItem};
+use crate::cli::ApplyArgs;
+use crate::config::{HiveMeta, NodeMeta};
+use crate::error::{ActivateError, EvalError, PlutoError};
+use crate::events::{DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent};
+use crate::eval::{EvalOptions, EvaluatedHost};
+use crate::ops::{OpsContext, resolve_git_rev};
+use crate::selector::HostSelector;
+use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget};
+
+/// Runs `pluto apply` with full-eval, build-all barrier, transfer, and magic rollback.
+pub async fn run_apply(
+    ctx: &OpsContext<'_>,
+    flake_ref: &str,
+    args: &ApplyArgs,
+) -> Result<(), PlutoError> {
+    let started = Instant::now();
+    let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
+    let node_meta = ctx.evaluator.load_node_meta(flake_ref).await?;
+    let selector = HostSelector::parse(&ctx.target.on, &ctx.target.wave)?;
+    let selected = selector.filter(&node_meta);
+    let git_rev = resolve_git_rev(flake_ref);
+
+    ctx.events.emit(PlutoEvent::RunStarted {
+        run_id: ctx.run_id.to_string(),
+        hive: hive_meta.name.clone(),
+        git_rev: git_rev.clone(),
+        mode: DeployMode::Apply,
+    });
+
+    for &(name, meta) in &selected {
+        ctx.events.emit(PlutoEvent::HostDiscovered {
+            host: name.to_string(),
+            wave: meta.wave,
+            arch: meta.system.clone(),
+            build_on_target: meta.build_on_target,
+        });
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: name.to_string(),
+            phase: HostPhase::Evaluating,
+            detail: None,
+        });
+    }
+
+    if selected.is_empty() {
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Ok(());
+    }
+
+    let selected_names: Vec<String> = selected.iter().map(|(n, _)| (*n).to_string()).collect();
+    let eval_report = ctx
+        .evaluator
+        .evaluate_jobs(&EvalOptions {
+            flake_ref: flake_ref.to_string(),
+            workers: ctx.user_config.eval.workers,
+            max_memory_mb: ctx.user_config.eval.max_memory_mb,
+            selected_hosts: selected_names,
+        })
+        .await?;
+
+    if !eval_report.errors.is_empty() {
+        let mut summary = Vec::new();
+        for (host, err) in &eval_report.errors {
+            ctx.events.emit(PlutoEvent::HostPhase {
+                host: host.clone(),
+                phase: HostPhase::Failed,
+                detail: Some(err.clone()),
+            });
+            summary.push(format!("{host}: {err}"));
+        }
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 2,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(EvalError::CommandFailed {
+            program: "nix-eval-jobs".to_string(),
+            code: 1,
+            stderr: summary.join("; "),
+        }
+        .into());
+    }
+
+    for (name, job) in &eval_report.jobs {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: name.clone(),
+            phase: HostPhase::Evaluated,
+            detail: Some(job.out_path.clone()),
+        });
+    }
+
+    let ssh = Arc::new(SshClient::new(
+        ctx.user_config.ssh.max_concurrent_auth,
+        Some(ctx.events.clone()),
+    )?);
+    let concurrency = args
+        .concurrency
+        .unwrap_or(hive_meta.rollout.concurrency)
+        .max(1);
+
+    let (plan_items, check_failures) = filter_unchanged_hosts(
+        ctx,
+        &ssh,
+        &selected,
+        &eval_report.jobs,
+        args.force,
+        concurrency,
+    )
+    .await;
+
+    if check_failures > 0 {
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 1,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(PlutoError::HostFailures {
+            count: check_failures,
+        });
+    }
+
+    if plan_items.is_empty() {
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Ok(());
+    }
+
+    let build_ctx = BuildContext {
+        hive_meta: &hive_meta,
+        ssh: Arc::clone(&ssh),
+        events: &ctx.events,
+        run_id: ctx.run_id,
+        concurrency,
+        fail_fast: args.fail_fast,
+    };
+    let build_outcome = build::build_all(&build_ctx, &plan_items).await;
+
+    if !build_outcome.failed.is_empty() {
+        emit_failed_build_logs(&hive_meta, &ssh, &plan_items, &build_outcome.failed, &ctx.events).await;
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 1,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(PlutoError::HostFailures {
+            count: build_outcome.failed.len(),
+        });
+    }
+
+    let lock_info = LockInfo {
+        engineer: current_engineer(),
+        git_rev,
+        run_id: ctx.run_id.to_string(),
+        started_at: Utc::now(),
+    };
+
+    let batch = ActivationBatch {
+        hive_meta: &hive_meta,
+        node_meta: &node_meta,
+        ssh: &ssh,
+        plan_items: &plan_items,
+        args,
+        lock_info: &lock_info,
+        run_id: ctx.run_id,
+        concurrency,
+        events: &ctx.events,
+    };
+    let (failures, lock_err) = execute_activations(&batch).await;
+
+    if let Some(err) = lock_err
+        && failures == 1
+    {
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: 3,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(err.into());
+    }
+
+    let exit_code = if failures == 0 { 0 } else { 1 };
+    ctx.events.emit(PlutoEvent::RunFinished {
+        exit_code,
+        duration_ms: started.elapsed().as_millis() as u64,
+    });
+
+    if failures > 0 {
+        return Err(PlutoError::HostFailures { count: failures });
+    }
+    Ok(())
+}
+
+async fn filter_unchanged_hosts(
+    ctx: &OpsContext<'_>,
+    ssh: &Arc<SshClient>,
+    selected: &[(&str, &NodeMeta)],
+    jobs: &BTreeMap<String, EvaluatedHost>,
+    force: bool,
+    concurrency: usize,
+) -> (Vec<BuildPlanItem>, usize) {
+    let mut plan_items = Vec::new();
+    let mut node_lookup = BTreeMap::new();
+    for &(name, meta) in selected {
+        node_lookup.insert(name, meta);
+    }
+
+    if force {
+        for (name, job) in jobs {
+            let meta = node_lookup[name.as_str()];
+            plan_items.push(BuildPlanItem {
+                host: name.clone(),
+                drv_path: job.drv_path.clone(),
+                out_path: job.out_path.clone(),
+                system: job.system.clone(),
+                mode: BuildMode::resolve(ctx.target, meta),
+                target: SshTarget::from_node(name, meta),
+            });
+        }
+        return (plan_items, 0);
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+    for (name, job) in jobs {
+        let meta = node_lookup[name.as_str()];
+        let target = SshTarget::from_node(name, meta);
+        let ssh = Arc::clone(ssh);
+        let sem = Arc::clone(&sem);
+        let name = name.clone();
+        let out_path = job.out_path.clone();
+
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore not closed");
+            let current = query_current_system(&ssh, &target).await;
+            (name, out_path, current)
+        });
+    }
+
+    let mut failures = 0usize;
+    let mut to_deploy = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok((name, desired, Ok(Some(current)))) if current == desired => {
+                ctx.events.emit(PlutoEvent::HostPhase {
+                    host: name,
+                    phase: HostPhase::Skipped,
+                    detail: Some("unchanged".to_string()),
+                });
+            }
+            Ok((name, _, Ok(_))) => to_deploy.push(name),
+            Ok((name, _, Err(err))) => {
+                ctx.events.emit(PlutoEvent::HostPhase {
+                    host: name,
+                    phase: HostPhase::Failed,
+                    detail: Some(err),
+                });
+                failures += 1;
+            }
+            Err(err) => {
+                ctx.events.emit(PlutoEvent::HostPhase {
+                    host: "unknown".to_string(),
+                    phase: HostPhase::Failed,
+                    detail: Some(err.to_string()),
+                });
+                failures += 1;
+            }
+        }
+    }
+
+    to_deploy.sort();
+    for name in to_deploy {
+        let job = &jobs[&name];
+        let meta = node_lookup[name.as_str()];
+        plan_items.push(BuildPlanItem {
+            host: name.clone(),
+            drv_path: job.drv_path.clone(),
+            out_path: job.out_path.clone(),
+            system: job.system.clone(),
+            mode: BuildMode::resolve(ctx.target, meta),
+            target: SshTarget::from_node(&name, meta),
+        });
+    }
+
+    (plan_items, failures)
+}
+
+async fn query_current_system(ssh: &SshClient, target: &SshTarget) -> Result<Option<String>, String> {
+    let out = ssh
+        .run(
+            target,
+            "readlink -f /run/current-system 2>/dev/null || true",
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(20)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.exit_code != 0 {
+        return Err(out.stderr.trim().to_string());
+    }
+    let trimmed = out.stdout.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
+async fn emit_failed_build_logs(
+    hive_meta: &HiveMeta,
+    ssh: &SshClient,
+    items: &[BuildPlanItem],
+    failed: &BTreeMap<String, String>,
+    events: &EventSender,
+) {
+    for item in items {
+        if !failed.contains_key(&item.host) {
+            continue;
+        }
+        let builder_uri = hive_meta
+            .builder
+            .as_ref()
+            .and_then(|b| b.for_system(&item.system));
+        if let Ok(log) =
+            build::fetch_build_log(item.mode, ssh, &item.target, builder_uri, &item.drv_path).await
+        {
+            let lines: Vec<&str> = log.lines().collect();
+            let start = lines.len().saturating_sub(60);
+            for line in &lines[start..] {
+                events.emit_log(&item.host, LogStream::Stderr, *line);
+            }
+        }
+    }
+}
+
+struct ActivationBatch<'a> {
+    hive_meta: &'a HiveMeta,
+    node_meta: &'a BTreeMap<String, NodeMeta>,
+    ssh: &'a Arc<SshClient>,
+    plan_items: &'a [BuildPlanItem],
+    args: &'a ApplyArgs,
+    lock_info: &'a LockInfo,
+    run_id: &'a str,
+    concurrency: usize,
+    events: &'a EventSender,
+}
+
+async fn execute_activations(batch: &ActivationBatch<'_>) -> (usize, Option<ActivateError>) {
+    let sem = Arc::new(Semaphore::new(batch.concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+
+    for item in batch.plan_items.iter().cloned() {
+        let meta = batch.node_meta[&item.host].clone();
+        let hive_meta = batch.hive_meta.clone();
+        let ssh = Arc::clone(batch.ssh);
+        let sem = Arc::clone(&sem);
+        let events = batch.events.clone();
+        let lock_info = batch.lock_info.clone();
+        let run_id = batch.run_id.to_string();
+        let action = batch.args.action;
+        let no_rollback = batch.args.no_rollback;
+
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore not closed");
+            if let Err(err) =
+                build::transfer_closure(item.mode, &hive_meta, &ssh, &item, &events).await
+            {
+                events.emit(PlutoEvent::HostPhase {
+                    host: item.host.clone(),
+                    phase: HostPhase::Failed,
+                    detail: Some(err.to_string()),
+                });
+                return Err(ActivateError::ActivationFailed {
+                    host: item.host,
+                    detail: err.to_string(),
+                });
+            }
+
+            let req = ActivateRequest {
+                host_name: item.host,
+                target: item.target,
+                new_system: item.out_path,
+                action,
+                rollback_cfg: meta.magic_rollback,
+                no_rollback,
+                watch_units: meta.watch_units,
+                checks: meta.checks,
+                lock_info,
+                run_id,
+            };
+            activate::activate_host(&ssh, &req, &events).await
+        });
+    }
+
+    let mut failures = 0usize;
+    let mut lock_err = None;
+    while let Some(res) = tasks.join_next().await {
+        match res {
+            Ok(Ok(outcome)) if outcome.status == ActivateStatus::Committed => {}
+            Ok(Ok(_)) => failures += 1,
+            Ok(Err(err @ ActivateError::LockHeld { .. })) => {
+                failures += 1;
+                if lock_err.is_none() {
+                    lock_err = Some(err);
+                }
+            }
+            Ok(Err(_)) | Err(_) => failures += 1,
+        }
+    }
+
+    (failures, lock_err)
+}
+
+pub(crate) fn current_engineer() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}

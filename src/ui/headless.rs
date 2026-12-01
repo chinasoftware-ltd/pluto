@@ -59,10 +59,34 @@ fn render_streaming_event(state: &AppState, env: &EventEnvelope, mode: OutputMod
             let reason = detail.as_deref().unwrap_or("failed");
             eprintln!("[{host}] {reason}");
         }
+        PlutoEvent::HostPhase {
+            host,
+            phase,
+            detail,
+        } if matches!(state.mode, Some(DeployMode::Apply | DeployMode::Rollback))
+            && is_deploy_headline_phase(*phase) =>
+        {
+            match detail.as_deref() {
+                Some(d) if !d.is_empty() => println!("[{host}] {phase:?}: {d}"),
+                _ => println!("[{host}] {phase:?}"),
+            }
+        }
+        PlutoEvent::HostCheckResult {
+            host,
+            name,
+            passed: false,
+            message,
+            ..
+        } if matches!(state.mode, Some(DeployMode::Apply | DeployMode::Rollback)) => {
+            eprintln!("[{host}] check '{name}' failed: {message}");
+        }
         PlutoEvent::RunFinished { .. } => match state.mode {
             Some(DeployMode::Status) => print!("{}", format_status_table(state, no_color)),
             Some(DeployMode::Locks) => print!("{}", format_locks_table(state, no_color)),
             Some(DeployMode::Exec) => print!("{}", format_exec_summary(state)),
+            Some(DeployMode::Apply | DeployMode::Rollback) => {
+                print!("{}", format_apply_summary(state, no_color));
+            }
             _ => {}
         },
         _ => {}
@@ -194,6 +218,86 @@ pub fn format_locks_table(state: &AppState, no_color: bool) -> String {
     let headers = ["Host", "State", "Engineer", "Rev", "Run ID", "Started", "Detail"];
     render_table(&mut out, &headers, &rows);
     out
+}
+
+fn is_deploy_headline_phase(phase: HostPhase) -> bool {
+    matches!(
+        phase,
+        HostPhase::Skipped
+            | HostPhase::Building
+            | HostPhase::BuildingOnTarget
+            | HostPhase::Built
+            | HostPhase::Pulling
+            | HostPhase::Activating
+            | HostPhase::Soaking
+            | HostPhase::Checking
+            | HostPhase::Finalizing
+            | HostPhase::Done
+            | HostPhase::RolledBack
+            | HostPhase::Failed
+    )
+}
+
+/// Formats a summary table for `apply` and `rollback` runs.
+pub fn format_apply_summary(state: &AppState, no_color: bool) -> String {
+    let mut out = String::new();
+    let mode_label = match state.mode {
+        Some(DeployMode::Rollback) => "Rollback",
+        _ => "Apply",
+    };
+    let ms = state.duration_ms.unwrap_or(0);
+    let _ = writeln!(out, "{mode_label} summary ({} hosts, {ms}ms):", state.hosts.len());
+    if state.hosts.is_empty() {
+        let _ = writeln!(out, "No hosts matched the selector.");
+        return out;
+    }
+
+    let rows: Vec<[String; 5]> = state
+        .hosts
+        .values()
+        .map(|h| apply_summary_row(h, no_color))
+        .collect();
+    let headers = ["Host", "Outcome", "Checks", "Reboot", "Detail"];
+    render_table(&mut out, &headers, &rows);
+    out
+}
+
+fn apply_summary_row(host: &HostView, no_color: bool) -> [String; 5] {
+    let outcome = match host.phase {
+        HostPhase::Done => colorize("done", "32", no_color),
+        HostPhase::Skipped => colorize("skipped", "36", no_color),
+        HostPhase::RolledBack => colorize("rolled back", "33", no_color),
+        HostPhase::Failed => colorize("failed", "31", no_color),
+        other => format!("{other:?}"),
+    };
+    let checks = if host.checks.is_empty() {
+        "-".to_string()
+    } else {
+        let passed = host.checks.iter().filter(|c| c.passed).count();
+        format!("{passed}/{}", host.checks.len())
+    };
+    let reboot = if host.detail.as_deref() == Some("reboot required") {
+        colorize("yes", "33", no_color)
+    } else {
+        "no".to_string()
+    };
+    let detail = host
+        .detail
+        .as_deref()
+        .map(sanitize_table_cell)
+        .unwrap_or_else(|| "-".to_string());
+    [host.name.clone(), outcome, checks, reboot, detail]
+}
+
+fn sanitize_table_cell(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 100;
+    if collapsed.chars().count() <= MAX_LEN {
+        collapsed
+    } else {
+        let truncated: String = collapsed.chars().take(MAX_LEN - 3).collect();
+        format!("{truncated}...")
+    }
 }
 
 fn format_exec_summary(state: &AppState) -> String {
@@ -347,5 +451,51 @@ mod tests {
         let lock_table = format_locks_table(&state, true);
         assert!(lock_table.contains("alice"));
         assert!(lock_table.contains("run-7"));
+    }
+
+    #[test]
+    fn formats_apply_summary_table() {
+        let mut state = AppState {
+            mode: Some(DeployMode::Apply),
+            duration_ms: Some(1500),
+            ..AppState::default()
+        };
+        let now = Utc::now();
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiscovered {
+                host: "vm-01".to_string(),
+                wave: 0,
+                arch: "x86_64-linux".to_string(),
+                build_on_target: false,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostCheckResult {
+                host: "vm-01".to_string(),
+                name: "fresh-ssh".to_string(),
+                passed: true,
+                elapsed_ms: 40,
+                message: "ok".to_string(),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "vm-01".to_string(),
+                phase: HostPhase::Done,
+                detail: Some("reboot required".to_string()),
+            },
+        });
+
+        let summary = format_apply_summary(&state, true);
+        assert!(summary.contains("Apply summary (1 hosts, 1500ms)"));
+        assert!(summary.contains("vm-01"));
+        assert!(summary.contains("done"));
+        assert!(summary.contains("1/1"));
+        assert!(summary.contains("yes"));
+        assert!(!sanitize_table_cell("line1\nline2\tline3").contains('\n'));
+        assert!(sanitize_table_cell(&"a".repeat(120)).ends_with("..."));
     }
 }

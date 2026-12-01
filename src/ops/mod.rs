@@ -1,7 +1,11 @@
+/// Full evaluation, build, transfer, and activation rollout.
+pub mod apply;
 /// Ad-hoc parallel command execution across hosts.
 pub mod exec;
 /// Remote host lock inspection and clearing.
 pub mod locks;
+/// Host generation rollback with health verification.
+pub mod rollback;
 /// Read-only fleet status probing.
 pub mod status;
 
