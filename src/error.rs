@@ -15,6 +15,21 @@ pub enum PlutoError {
     #[snafu(display("{source}"))]
     Eval { source: EvalError },
 
+    #[snafu(display("{source}"))]
+    Ssh { source: SshError },
+
+    #[snafu(display("{source}"))]
+    Event { source: EventError },
+
+    #[snafu(display("{source}"))]
+    Ops { source: OpsError },
+
+    #[snafu(display("{count} host(s) failed"))]
+    HostFailures { count: usize },
+
+    #[snafu(display("interrupted"))]
+    Interrupted,
+
     #[snafu(display("command '{command}' is not implemented yet"))]
     UnimplementedCommand { command: &'static str },
 }
@@ -23,8 +38,13 @@ impl PlutoError {
     /// Returns the process exit code corresponding to this error.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Config { .. } | Self::Selector { .. } | Self::Eval { .. } => 2,
-            Self::UnimplementedCommand { .. } => 2,
+            Self::Config { .. }
+            | Self::Selector { .. }
+            | Self::Eval { .. }
+            | Self::UnimplementedCommand { .. } => 2,
+            Self::Ops { source } => source.exit_code(),
+            Self::Ssh { .. } | Self::Event { .. } | Self::HostFailures { .. } => 1,
+            Self::Interrupted => 130,
         }
     }
 }
@@ -44,6 +64,24 @@ impl From<SelectorError> for PlutoError {
 impl From<EvalError> for PlutoError {
     fn from(source: EvalError) -> Self {
         Self::Eval { source }
+    }
+}
+
+impl From<SshError> for PlutoError {
+    fn from(source: SshError) -> Self {
+        Self::Ssh { source }
+    }
+}
+
+impl From<EventError> for PlutoError {
+    fn from(source: EventError) -> Self {
+        Self::Event { source }
+    }
+}
+
+impl From<OpsError> for PlutoError {
+    fn from(source: OpsError) -> Self {
+        Self::Ops { source }
     }
 }
 
@@ -130,4 +168,83 @@ pub enum EvalError {
 
     #[snafu(display("failed to serialize JSON output: {source}"))]
     SerializeJson { source: serde_json::Error },
+}
+
+/// Errors encountered during OpenSSH transport and command execution.
+#[derive(Debug, Snafu)]
+#[snafu(module(ssh), visibility(pub))]
+pub enum SshError {
+    #[snafu(display("failed to spawn ssh for '{host}': {source}"))]
+    Spawn {
+        host: String,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("failed to create ssh control directory {path}: {source}", path = path.display()))]
+    ControlDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("ssh command on '{host}' timed out after {secs}s"))]
+    Timeout { host: String, secs: u64 },
+
+    #[snafu(display("ssh I/O error on '{host}': {source}"))]
+    Io {
+        host: String,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("ssh command on '{host}' failed with exit status {code}: {stderr}"))]
+    CommandFailed {
+        host: String,
+        code: i32,
+        stderr: String,
+    },
+}
+
+/// Errors encountered by the event recorder.
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub))]
+pub enum EventError {
+    #[snafu(display("failed to create state directory {path}: {source}", path = path.display()))]
+    CreateStateDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("failed to write run log {path}: {source}", path = path.display()))]
+    WriteRunLog {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Errors encountered during fleet operations.
+#[derive(Debug, Snafu)]
+#[snafu(visibility(pub))]
+pub enum OpsError {
+    #[snafu(display("no hives configured in ~/.config/pluto/config.toml"))]
+    NoHivesConfigured,
+
+    #[snafu(display("invalid duration '{raw}' (expected number with s, m, h, or d suffix)"))]
+    InvalidDuration { raw: String },
+
+    #[snafu(display("refusing to remove host locks without --force"))]
+    UnlockRequiresForce,
+
+    #[snafu(display("host '{host}' is locked by {holder}"))]
+    LockHeld { host: String, holder: String },
+}
+
+impl OpsError {
+    /// Returns the CLI exit code for this operation error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::NoHivesConfigured | Self::InvalidDuration { .. } | Self::UnlockRequiresForce => {
+                2
+            }
+            Self::LockHeld { .. } => 3,
+        }
+    }
 }

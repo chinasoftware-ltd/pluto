@@ -1,0 +1,508 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use snafu::ResultExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::config::NodeMeta;
+use crate::error::SshError;
+use crate::error::ssh::{ControlDirSnafu, IoSnafu, SpawnSnafu};
+use crate::events::{EventSender, LogStream, PlutoEvent};
+
+static CONTROL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Remote host connection target resolved from `NodeMeta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub name: String,
+    pub host: String,
+    pub user: Option<String>,
+    pub port: u16,
+}
+
+impl SshTarget {
+    /// Builds an `SshTarget` from a node's name and evaluated `NodeMeta`.
+    pub fn from_node(name: &str, meta: &NodeMeta) -> Self {
+        Self {
+            name: name.to_string(),
+            host: meta.host.clone(),
+            user: meta.user.clone(),
+            port: meta.port,
+        }
+    }
+
+    /// Formats the SSH destination (`user@host` or `host`).
+    pub fn destination(&self) -> String {
+        match &self.user {
+            Some(user) if !user.is_empty() => format!("{user}@{}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+}
+
+/// Connection mode for an SSH invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SshMode {
+    #[default]
+    Multiplexed,
+    Fresh,
+}
+
+/// Execution options for running a command over SSH.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SshExecOpts {
+    pub mode: SshMode,
+    pub timeout: Option<Duration>,
+    pub stream_logs: bool,
+    pub privileged: bool,
+}
+
+/// Captured result of a completed SSH command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct HostConnState {
+    established: bool,
+    is_root: Option<bool>,
+}
+
+/// OpenSSH client managing ControlMaster sockets, auth touch serialization, and implicit sudo.
+pub struct SshClient {
+    control_dir: PathBuf,
+    auth_semaphore: Option<Arc<Semaphore>>,
+    events: Option<EventSender>,
+    hosts: Arc<Mutex<HashMap<String, Arc<Mutex<HostConnState>>>>>,
+}
+
+impl SshClient {
+    /// Creates an `SshClient` with an isolated short control socket directory.
+    pub fn new(
+        max_concurrent_auth: Option<usize>,
+        events: Option<EventSender>,
+    ) -> Result<Self, SshError> {
+        let seq = CONTROL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let control_dir = PathBuf::from(format!("/tmp/pluto-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&control_dir).context(ControlDirSnafu {
+            path: control_dir.clone(),
+        })?;
+        let auth_semaphore = max_concurrent_auth.map(|n| Arc::new(Semaphore::new(n.max(1))));
+        Ok(Self {
+            control_dir,
+            auth_semaphore,
+            events,
+            hosts: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Runs a remote command according to `opts`.
+    pub async fn run(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        opts: SshExecOpts,
+    ) -> Result<SshOutput, SshError> {
+        let effective_cmd = if opts.privileged {
+            let is_root = self.ensure_uid_known(target).await?;
+            wrap_privileged_cmd(remote_cmd, is_root)
+        } else {
+            remote_cmd.to_string()
+        };
+
+        self.execute_ssh(target, &effective_cmd, opts).await
+    }
+
+    /// Runs a privileged remote command, using `sudo -n` automatically when not root.
+    pub async fn run_privileged(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        mut opts: SshExecOpts,
+    ) -> Result<SshOutput, SshError> {
+        opts.privileged = true;
+        self.run(target, remote_cmd, opts).await
+    }
+
+    async fn host_mutex(&self, name: &str) -> Arc<Mutex<HostConnState>> {
+        let mut map = self.hosts.lock().await;
+        Arc::clone(
+            map.entry(name.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(HostConnState::default()))),
+        )
+    }
+
+    async fn ensure_uid_known(&self, target: &SshTarget) -> Result<bool, SshError> {
+        let host_lock = self.host_mutex(&target.name).await;
+        let mut guard = host_lock.lock().await;
+        if let Some(is_root) = guard.is_root {
+            return Ok(is_root);
+        }
+
+        let probe_opts = SshExecOpts {
+            mode: SshMode::Multiplexed,
+            timeout: Some(Duration::from_secs(20)),
+            stream_logs: false,
+            privileged: false,
+        };
+        let out = self
+            .run_ssh_command(target, "id -u", probe_opts, !guard.established)
+            .await?;
+        if out.exit_code != 0 {
+            return Err(SshError::CommandFailed {
+                host: target.name.clone(),
+                code: out.exit_code,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        guard.established = true;
+        let is_root = out.stdout.trim() == "0";
+        guard.is_root = Some(is_root);
+        Ok(is_root)
+    }
+
+    async fn execute_ssh(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        opts: SshExecOpts,
+    ) -> Result<SshOutput, SshError> {
+        if opts.mode == SshMode::Fresh {
+            return self.run_ssh_command(target, remote_cmd, opts, true).await;
+        }
+
+        let host_lock = self.host_mutex(&target.name).await;
+        let mut guard = host_lock.lock().await;
+        if !guard.established {
+            let out = self.run_ssh_command(target, remote_cmd, opts, true).await?;
+            guard.established = true;
+            return Ok(out);
+        }
+        drop(guard);
+
+        self.run_ssh_command(target, remote_cmd, opts, false).await
+    }
+
+    async fn run_ssh_command(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        opts: SshExecOpts,
+        needs_auth_slot: bool,
+    ) -> Result<SshOutput, SshError> {
+        let _permit = if needs_auth_slot {
+            if let Some(sem) = &self.auth_semaphore {
+                let permit = sem.acquire().await.expect("semaphore not closed");
+                if let Some(events) = &self.events {
+                    events.emit(PlutoEvent::AuthTouchRequired {
+                        host: target.name.clone(),
+                        started_at: Utc::now(),
+                    });
+                }
+                Some(permit)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let result = self.spawn_and_collect(target, remote_cmd, opts).await;
+
+        if _permit.is_some()
+            && let Some(events) = &self.events
+        {
+            events.emit(PlutoEvent::AuthTouchCleared {
+                host: target.name.clone(),
+            });
+        }
+
+        result
+    }
+
+    async fn spawn_and_collect(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        opts: SshExecOpts,
+    ) -> Result<SshOutput, SshError> {
+        let control_arg = match opts.mode {
+            SshMode::Multiplexed => Some(self.control_dir.as_path()),
+            SshMode::Fresh => None,
+        };
+        let args = build_ssh_args(target, opts.mode, control_arg, remote_cmd);
+
+        let started = Instant::now();
+        let mut cmd = Command::new("ssh");
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().context(SpawnSnafu {
+            host: target.name.clone(),
+        })?;
+
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+
+        let events_out = if opts.stream_logs {
+            self.events.clone()
+        } else {
+            None
+        };
+        let events_err = events_out.clone();
+        let host_out = target.name.clone();
+        let host_err = target.name.clone();
+
+        let out_task =
+            tokio::spawn(async move { read_stream(stdout, host_out, LogStream::Stdout, events_out).await });
+        let err_task =
+            tokio::spawn(async move { read_stream(stderr, host_err, LogStream::Stderr, events_err).await });
+
+        let status = match opts.timeout {
+            Some(dur) => match tokio::time::timeout(dur, child.wait()).await {
+                Ok(res) => res.context(IoSnafu {
+                    host: target.name.clone(),
+                })?,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    out_task.abort();
+                    err_task.abort();
+                    return Err(SshError::Timeout {
+                        host: target.name.clone(),
+                        secs: dur.as_secs(),
+                    });
+                }
+            },
+            None => child.wait().await.context(IoSnafu {
+                host: target.name.clone(),
+            })?,
+        };
+
+        let stdout_text = out_task
+            .await
+            .map_err(|e| SshError::Io {
+                host: target.name.clone(),
+                source: std::io::Error::other(e),
+            })?
+            .context(IoSnafu {
+                host: target.name.clone(),
+            })?;
+        let stderr_text = err_task
+            .await
+            .map_err(|e| SshError::Io {
+                host: target.name.clone(),
+                source: std::io::Error::other(e),
+            })?
+            .context(IoSnafu {
+                host: target.name.clone(),
+            })?;
+
+        Ok(SshOutput {
+            exit_code: status.code().unwrap_or(1),
+            stdout: stdout_text,
+            stderr: stderr_text,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+impl Drop for SshClient {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.control_dir);
+    }
+}
+
+async fn read_stream<R: AsyncRead + Unpin>(
+    reader: R,
+    host: String,
+    stream: LogStream,
+    events: Option<EventSender>,
+) -> Result<String, std::io::Error> {
+    let mut lines = BufReader::new(reader).lines();
+    let mut collected = String::new();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(ev) = &events {
+            ev.emit_log(&host, stream, &line);
+        }
+        if !collected.is_empty() {
+            collected.push('\n');
+        }
+        collected.push_str(&line);
+    }
+    Ok(collected)
+}
+
+/// Builds the argument vector passed to `ssh`.
+pub fn build_ssh_args(
+    target: &SshTarget,
+    mode: SshMode,
+    control_dir: Option<&Path>,
+    remote_cmd: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        target.port.to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ];
+
+    match mode {
+        SshMode::Multiplexed => {
+            let path_pattern = control_dir
+                .map(|d| format!("{}/%C", d.display()))
+                .unwrap_or_else(|| "/tmp/pluto-%C".to_string());
+            args.extend([
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+                "-o".to_string(),
+                "ControlPersist=60s".to_string(),
+                "-o".to_string(),
+                format!("ControlPath={path_pattern}"),
+            ]);
+        }
+        SshMode::Fresh => {
+            args.extend([
+                "-o".to_string(),
+                "ControlMaster=no".to_string(),
+                "-o".to_string(),
+                "ControlPath=none".to_string(),
+            ]);
+        }
+    }
+
+    args.push("--".to_string());
+    args.push(target.destination());
+    args.push(remote_cmd.to_string());
+    args
+}
+
+/// Wraps `remote_cmd` in `sudo -n -- sh -c` when the remote session is non-root.
+pub fn wrap_privileged_cmd(remote_cmd: &str, is_root: bool) -> String {
+    if is_root {
+        remote_cmd.to_string()
+    } else {
+        format!("sudo -n -- sh -c {}", shell_quote(remote_cmd))
+    }
+}
+
+/// Quotes a single shell argument using POSIX single-quote escaping.
+pub fn shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Joins an argument slice into a safely quoted remote shell command string.
+pub fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_and_joins_shell_arguments_safely() {
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("simple"), "'simple'");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
+        assert_eq!(shell_quote("$HOME`id`\n"), "'$HOME`id`\n'");
+
+        let joined = join_shell_args(&[
+            "systemctl".to_string(),
+            "status".to_string(),
+            "foo bar".to_string(),
+        ]);
+        assert_eq!(joined, "'systemctl' 'status' 'foo bar'");
+    }
+
+    #[test]
+    fn formats_target_destination_with_and_without_user() {
+        let no_user = SshTarget {
+            name: "nuc-01".to_string(),
+            host: "nuc-01.vpn.internal".to_string(),
+            user: None,
+            port: 22,
+        };
+        assert_eq!(no_user.destination(), "nuc-01.vpn.internal");
+
+        let with_user = SshTarget {
+            name: "nuc-01".to_string(),
+            host: "nuc-01.vpn.internal".to_string(),
+            user: Some("root".to_string()),
+            port: 2222,
+        };
+        assert_eq!(with_user.destination(), "root@nuc-01.vpn.internal");
+    }
+
+    #[test]
+    fn builds_multiplexed_and_fresh_ssh_args() {
+        let target = SshTarget {
+            name: "raspi-01".to_string(),
+            host: "10.0.0.5".to_string(),
+            user: Some("ops".to_string()),
+            port: 2222,
+        };
+        let control_dir = Path::new("/tmp/pluto-999-0");
+        let mux = build_ssh_args(&target, SshMode::Multiplexed, Some(control_dir), "uname -a");
+        assert!(mux.contains(&"ControlMaster=auto".to_string()));
+        let cp = mux
+            .iter()
+            .find(|a| a.starts_with("ControlPath="))
+            .unwrap();
+        assert!(cp.len() < 100);
+        assert_eq!(
+            &mux[mux.len() - 3..],
+            &["--", "ops@10.0.0.5", "uname -a"]
+        );
+
+        let fresh = build_ssh_args(&target, SshMode::Fresh, None, "true");
+        assert!(fresh.contains(&"ControlMaster=no".to_string()));
+        assert!(fresh.contains(&"ControlPath=none".to_string()));
+    }
+
+    #[test]
+    fn wraps_privileged_commands_only_for_non_root() {
+        assert_eq!(wrap_privileged_cmd("rm -f /run/pluto.lock", true), "rm -f /run/pluto.lock");
+        assert_eq!(
+            wrap_privileged_cmd("rm -f /run/pluto.lock", false),
+            "sudo -n -- sh -c 'rm -f /run/pluto.lock'"
+        );
+    }
+}
