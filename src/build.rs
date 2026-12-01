@@ -592,7 +592,7 @@ pub fn build_realise_cmd(drvs: &[String], run_id: &str, fail_fast: bool) -> Stri
     parts.join(" ")
 }
 
-async fn verify_remote_out_paths(
+pub(crate) async fn verify_remote_out_paths(
     ssh: &SshClient,
     target: &SshTarget,
     batch: &[BuildPlanItem],
@@ -628,7 +628,7 @@ async fn verify_remote_out_paths(
         .collect()
 }
 
-async fn run_local_nix(
+pub(crate) async fn run_local_nix(
     program: &str,
     args: &[String],
     nix_sshopts: Option<&str>,
@@ -657,24 +657,13 @@ async fn run_local_nix(
     Ok(())
 }
 
-async fn run_local_capture(
+pub(crate) async fn run_local_capture(
     program: &str,
     args: &[String],
     nix_sshopts: Option<&str>,
     context: &str,
 ) -> Result<String, BuildError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(opts) = nix_sshopts {
-        cmd.env("NIX_SSHOPTS", opts);
-    }
-
-    let output = cmd.output().await.context(SpawnSnafu {
-        program: program.to_string(),
-    })?;
+    let output = exec_local(program, args, nix_sshopts).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() && stdout.trim().is_empty() {
@@ -688,6 +677,42 @@ async fn run_local_capture(
     Ok(combine_logs(&stdout, &stderr))
 }
 
+pub(crate) async fn run_local_stdout(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+    context: &str,
+) -> Result<String, BuildError> {
+    let output = exec_local(program, args, nix_sshopts).await?;
+    if !output.status.success() {
+        return Err(BuildError::CommandFailed {
+            program: program.to_string(),
+            context: context.to_string(),
+            code: output.status.code().unwrap_or(1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn exec_local(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+) -> Result<std::process::Output, BuildError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(opts) = nix_sshopts {
+        cmd.env("NIX_SSHOPTS", opts);
+    }
+    cmd.output().await.context(SpawnSnafu {
+        program: program.to_string(),
+    })
+}
+
 fn combine_logs(stdout: &str, stderr: &str) -> String {
     match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
         (false, true) => stdout.to_string(),
@@ -697,7 +722,7 @@ fn combine_logs(stdout: &str, stderr: &str) -> String {
     }
 }
 
-fn dedup_strings<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<String> {
+pub(crate) fn dedup_strings<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<String> {
     let set: BTreeSet<&'a str> = iter.collect();
     set.into_iter().map(ToOwned::to_owned).collect()
 }

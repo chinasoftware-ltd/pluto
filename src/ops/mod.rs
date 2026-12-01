@@ -4,6 +4,8 @@ pub mod apply;
 pub mod exec;
 /// Remote host lock inspection and clearing.
 pub mod locks;
+/// Strictly read-only change planning and closure diffing.
+pub mod plan;
 /// Host generation rollback with health verification.
 pub mod rollback;
 /// Read-only fleet status probing.
