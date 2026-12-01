@@ -25,6 +25,8 @@ pub struct SshTarget {
     pub host: String,
     pub user: Option<String>,
     pub port: u16,
+    pub proxy_jump: Option<String>,
+    pub ssh_opts: Vec<String>,
 }
 
 impl SshTarget {
@@ -35,6 +37,8 @@ impl SshTarget {
             host: meta.host.clone(),
             user: meta.user.clone(),
             port: meta.port,
+            proxy_jump: meta.proxy_jump.clone(),
+            ssh_opts: meta.ssh_opts.clone(),
         }
     }
 
@@ -391,6 +395,14 @@ pub fn build_ssh_args(
         }
     }
 
+    if let Some(jump) = &target.proxy_jump
+        && !jump.is_empty()
+    {
+        args.push("-J".to_string());
+        args.push(jump.clone());
+    }
+    args.extend(target.ssh_opts.iter().cloned());
+
     args.push("--".to_string());
     args.push(target.destination());
     args.push(remote_cmd.to_string());
@@ -459,6 +471,8 @@ mod tests {
             host: "nuc-01.vpn.internal".to_string(),
             user: None,
             port: 22,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
         };
         assert_eq!(no_user.destination(), "nuc-01.vpn.internal");
 
@@ -467,6 +481,8 @@ mod tests {
             host: "nuc-01.vpn.internal".to_string(),
             user: Some("root".to_string()),
             port: 2222,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
         };
         assert_eq!(with_user.destination(), "root@nuc-01.vpn.internal");
     }
@@ -478,6 +494,8 @@ mod tests {
             host: "10.0.0.5".to_string(),
             user: Some("ops".to_string()),
             port: 2222,
+            proxy_jump: Some("root@jump.example.com".to_string()),
+            ssh_opts: vec!["-o".to_string(), "StrictHostKeyChecking=accept-new".to_string()],
         };
         let control_dir = Path::new("/tmp/pluto-999-0");
         let mux = build_ssh_args(&target, SshMode::Multiplexed, Some(control_dir), "uname -a");
@@ -487,14 +505,23 @@ mod tests {
             .find(|a| a.starts_with("ControlPath="))
             .unwrap();
         assert!(cp.len() < 100);
+        let jump_idx = mux.iter().position(|a| a == "-J").unwrap();
+        assert_eq!(mux[jump_idx + 1], "root@jump.example.com");
         assert_eq!(
-            &mux[mux.len() - 3..],
-            &["--", "ops@10.0.0.5", "uname -a"]
+            &mux[mux.len() - 5..],
+            &[
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "--",
+                "ops@10.0.0.5",
+                "uname -a"
+            ]
         );
 
         let fresh = build_ssh_args(&target, SshMode::Fresh, None, "true");
         assert!(fresh.contains(&"ControlMaster=no".to_string()));
         assert!(fresh.contains(&"ControlPath=none".to_string()));
+        assert!(fresh.contains(&"-J".to_string()));
     }
 
     #[test]

@@ -124,6 +124,8 @@ mod tests {
             host: "host.internal".to_string(),
             user: None,
             port: 22,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             wave,
             build_on_target: false,

@@ -104,6 +104,8 @@
             (multiHive.nodeMeta.raspi-01.user == null)
 
             (multiHive.nodeMeta.nuc-01.system == "x86_64-linux")
+            (multiHive.nodeMeta.nuc-01.proxyJump == null)
+            (multiHive.nodeMeta.nuc-01.sshOpts == [ ])
             (multiHive.nodeMeta.nuc-01.checks.api-ready.type == "http")
             (multiHive.nodeMeta.nuc-01.checks.api-ready.origin == "remote")
             (multiHive.nodeMeta.nuc-01.watchUnits == [ "my-api.service" ])

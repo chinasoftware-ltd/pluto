@@ -313,6 +313,10 @@ pub struct NodeMeta {
     pub user: Option<String>,
     pub port: u16,
     #[serde(default)]
+    pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub ssh_opts: Vec<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub wave: i32,
     #[serde(default)]

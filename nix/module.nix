@@ -47,6 +47,14 @@ in
       type = types.port;
       default = 22;
     };
+    proxyJump = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+    };
+    sshOpts = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+    };
     tags = mkOption {
       type = types.listOf types.str;
       default = [ ];
