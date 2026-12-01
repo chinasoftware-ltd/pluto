@@ -1,0 +1,784 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use snafu::ResultExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::cli::TargetArgs;
+use crate::config::{BuilderSpec, HiveMeta, NodeMeta};
+use crate::error::BuildError;
+use crate::error::build::SpawnSnafu;
+use crate::events::{EventSender, HostPhase, PlutoEvent};
+use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget, shell_quote};
+
+/// Closure build and distribution strategy for a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    RemoteBuilderAttic,
+    BuildOnTarget,
+    LocalDirect,
+}
+
+impl BuildMode {
+    /// Resolves the effective build mode from CLI overrides and host metadata.
+    pub fn resolve(target: &TargetArgs, node: &NodeMeta) -> Self {
+        if target.local && target.direct {
+            Self::LocalDirect
+        } else if target.build_on_target || node.build_on_target {
+            Self::BuildOnTarget
+        } else {
+            Self::RemoteBuilderAttic
+        }
+    }
+}
+
+/// Evaluated host derivation scheduled for building.
+#[derive(Debug, Clone)]
+pub struct BuildPlanItem {
+    pub host: String,
+    pub drv_path: String,
+    pub out_path: String,
+    pub system: String,
+    pub mode: BuildMode,
+    pub target: SshTarget,
+}
+
+/// Aggregated result of building all selected hosts before activation.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOutcome {
+    pub succeeded: Vec<String>,
+    pub failed: BTreeMap<String, String>,
+}
+
+/// Shared execution context for the build phase.
+pub struct BuildContext<'a> {
+    pub hive_meta: &'a HiveMeta,
+    pub ssh: Arc<SshClient>,
+    pub events: &'a EventSender,
+    pub run_id: &'a str,
+    pub concurrency: usize,
+    pub fail_fast: bool,
+}
+
+/// Builds all planned host derivations before any activation begins.
+pub async fn build_all(ctx: &BuildContext<'_>, items: &[BuildPlanItem]) -> BuildOutcome {
+    let mut outcome = BuildOutcome::default();
+    let mut remote_items = Vec::new();
+    let mut target_items = Vec::new();
+    let mut local_items = Vec::new();
+
+    for item in items {
+        match item.mode {
+            BuildMode::RemoteBuilderAttic => remote_items.push(item.clone()),
+            BuildMode::BuildOnTarget => target_items.push(item.clone()),
+            BuildMode::LocalDirect => local_items.push(item.clone()),
+        }
+    }
+
+    if !remote_items.is_empty() {
+        run_remote_builder_batches(ctx, &remote_items, &mut outcome).await;
+        if ctx.fail_fast && !outcome.failed.is_empty() {
+            return outcome;
+        }
+    }
+
+    if !target_items.is_empty() {
+        run_on_target_builds(ctx, &target_items, &mut outcome).await;
+        if ctx.fail_fast && !outcome.failed.is_empty() {
+            return outcome;
+        }
+    }
+
+    if !local_items.is_empty() {
+        run_local_builds(ctx, &local_items, &mut outcome).await;
+    }
+
+    outcome
+}
+
+/// Transfers a built closure to a target host when required by `mode`.
+pub async fn transfer_closure(
+    mode: BuildMode,
+    hive_meta: &HiveMeta,
+    ssh: &SshClient,
+    item: &BuildPlanItem,
+    events: &EventSender,
+) -> Result<(), BuildError> {
+    match mode {
+        BuildMode::BuildOnTarget => Ok(()),
+        BuildMode::RemoteBuilderAttic => {
+            let attic = hive_meta.attic.as_ref().ok_or_else(|| {
+                BuildError::MissingAtticConfig {
+                    host: item.host.clone(),
+                }
+            })?;
+            let substituter = format!("{}/{}", attic.endpoint.trim_end_matches('/'), attic.cache);
+            events.emit(PlutoEvent::HostPhase {
+                host: item.host.clone(),
+                phase: HostPhase::Pulling,
+                detail: Some("pulling from attic".to_string()),
+            });
+            let trusted_flag = attic
+                .public_key
+                .as_deref()
+                .map(|pk| format!("--option extra-trusted-public-keys {} ", shell_quote(pk)))
+                .unwrap_or_default();
+            let gc_root = format!("/tmp/pluto-gcroot-{}-pull", item.host);
+            let cmd = format!(
+                "nix-store --realise --add-root {} --indirect --option extra-substituters {} {}{}",
+                shell_quote(&gc_root),
+                shell_quote(&substituter),
+                trusted_flag,
+                shell_quote(&item.out_path)
+            );
+            let opts = SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(600)),
+                stream_logs: false,
+                privileged: true,
+            };
+            let out = ssh.run_privileged(&item.target, &cmd, opts).await?;
+            if out.exit_code != 0 {
+                return Err(BuildError::CommandFailed {
+                    program: "nix copy".to_string(),
+                    context: format!("attic pull on {}", item.host),
+                    code: out.exit_code,
+                    stderr: out.stderr.trim().to_string(),
+                });
+            }
+            Ok(())
+        }
+        BuildMode::LocalDirect => {
+            events.emit(PlutoEvent::HostPhase {
+                host: item.host.clone(),
+                phase: HostPhase::Pulling,
+                detail: Some("copying closure over ssh".to_string()),
+            });
+            let ssh_opts = item.target.nix_ssh_opts(Some(ssh.control_dir()));
+            let args = vec![
+                "copy".to_string(),
+                "--no-check-sigs".to_string(),
+                "--to".to_string(),
+                item.target.ssh_ng_uri(),
+                item.out_path.clone(),
+            ];
+            run_local_nix("nix", &args, Some(&ssh_opts), &item.host).await
+        }
+    }
+}
+
+/// Fetches raw Nix build logs for a failed derivation on demand.
+pub async fn fetch_build_log(
+    mode: BuildMode,
+    ssh: &SshClient,
+    target: &SshTarget,
+    builder_spec: Option<&BuilderSpec>,
+    drv_path: &str,
+) -> Result<String, BuildError> {
+    match mode {
+        BuildMode::LocalDirect => run_local_capture("nix", &["log".into(), drv_path.into()], None, &target.name).await,
+        BuildMode::BuildOnTarget => {
+            let cmd = format!("nix log {}", shell_quote(drv_path));
+            let opts = SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(30)),
+                stream_logs: false,
+                privileged: false,
+            };
+            let out = ssh.run(target, &cmd, opts).await?;
+            Ok(combine_logs(&out.stdout, &out.stderr))
+        }
+        BuildMode::RemoteBuilderAttic => {
+            let spec = builder_spec.ok_or_else(|| BuildError::MissingBuilder {
+                host: target.name.clone(),
+                system: String::new(),
+            })?;
+            let builder = spec.to_ssh_target()?;
+            let cmd = format!("nix log {}", shell_quote(drv_path));
+            let opts = SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(30)),
+                stream_logs: false,
+                privileged: false,
+            };
+            let out = ssh.run(&builder, &cmd, opts).await?;
+            Ok(combine_logs(&out.stdout, &out.stderr))
+        }
+    }
+}
+
+async fn run_remote_builder_batches(
+    ctx: &BuildContext<'_>,
+    items: &[BuildPlanItem],
+    outcome: &mut BuildOutcome,
+) {
+    let Some(attic) = &ctx.hive_meta.attic else {
+        for item in items {
+            let err = BuildError::MissingAtticConfig {
+                host: item.host.clone(),
+            }
+            .to_string();
+            record_build_failure(ctx.events, outcome, &item.host, err);
+        }
+        return;
+    };
+
+    let mut by_builder: BTreeMap<BuilderSpec, Vec<BuildPlanItem>> = BTreeMap::new();
+    for item in items {
+        let Some(spec) = ctx
+            .hive_meta
+            .builder
+            .as_ref()
+            .and_then(|b| b.for_system(&item.system))
+        else {
+            let err = BuildError::MissingBuilder {
+                host: item.host.clone(),
+                system: item.system.clone(),
+            }
+            .to_string();
+            record_build_failure(ctx.events, outcome, &item.host, err);
+            continue;
+        };
+        by_builder.entry(spec.clone()).or_default().push(item.clone());
+    }
+
+    for (spec, batch) in by_builder {
+        if ctx.fail_fast && !outcome.failed.is_empty() {
+            break;
+        }
+        run_single_builder_batch(ctx, &spec, &attic.cache, &batch, outcome).await;
+    }
+}
+
+async fn run_single_builder_batch(
+    ctx: &BuildContext<'_>,
+    builder_spec: &BuilderSpec,
+    cache_name: &str,
+    batch: &[BuildPlanItem],
+    outcome: &mut BuildOutcome,
+) {
+    let builder_target = match builder_spec.to_ssh_target() {
+        Ok(t) => t,
+        Err(err) => {
+            for item in batch {
+                record_build_failure(ctx.events, outcome, &item.host, err.to_string());
+            }
+            return;
+        }
+    };
+
+    let builder_uri = builder_spec.uri();
+    for item in batch {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: item.host.clone(),
+            phase: HostPhase::Building,
+            detail: Some(format!("builder {builder_uri}")),
+        });
+    }
+
+    if let Err(err) = ctx
+        .ssh
+        .run(
+            &builder_target,
+            "true",
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(20)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await
+    {
+        for item in batch {
+            record_build_failure(ctx.events, outcome, &item.host, err.to_string());
+        }
+        return;
+    }
+
+    let drvs: Vec<String> = dedup_strings(batch.iter().map(|i| i.drv_path.as_str()));
+    let mut copy_args = vec![
+        "copy".to_string(),
+        "--derivation".to_string(),
+        "--no-check-sigs".to_string(),
+        "--to".to_string(),
+        builder_target.ssh_ng_uri(),
+    ];
+    copy_args.extend(drvs.iter().cloned());
+    let ssh_opts = builder_target.nix_ssh_opts(Some(ctx.ssh.control_dir()));
+    if let Err(err) = run_local_nix("nix", &copy_args, Some(&ssh_opts), "builder drv copy").await {
+        for item in batch {
+            record_build_failure(ctx.events, outcome, &item.host, err.to_string());
+        }
+        return;
+    }
+
+    let realise_cmd = build_realise_cmd(&drvs, ctx.run_id, ctx.fail_fast);
+    let opts = SshExecOpts {
+        mode: SshMode::Multiplexed,
+        timeout: None,
+        stream_logs: false,
+        privileged: false,
+    };
+    let realise_out = ctx.ssh.run(&builder_target, &realise_cmd, opts).await;
+
+    let built_outs = verify_remote_out_paths(&ctx.ssh, &builder_target, batch).await;
+    let gc_cleanup = format!("rm -f /tmp/pluto-gcroot-{}-*", shell_quote(ctx.run_id));
+    let _ = ctx
+        .ssh
+        .run(
+            &builder_target,
+            &gc_cleanup,
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(15)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await;
+
+    let mut to_push = Vec::new();
+    let realise_err = match &realise_out {
+        Ok(out) if out.exit_code == 0 => None,
+        Ok(out) => Some(out.stderr.trim().to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+
+    for item in batch {
+        if built_outs.contains(&item.out_path) {
+            to_push.push(item.clone());
+        } else {
+            let reason = realise_err
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "build failed on builder".to_string());
+            record_build_failure(ctx.events, outcome, &item.host, reason);
+        }
+    }
+
+    if to_push.is_empty() {
+        return;
+    }
+
+    let push_outs: Vec<String> = dedup_strings(to_push.iter().map(|i| i.out_path.as_str()));
+    let push_args: Vec<String> = push_outs.iter().map(|p| shell_quote(p)).collect();
+    let push_cmd = format!(
+        "attic push {} {}",
+        shell_quote(cache_name),
+        push_args.join(" ")
+    );
+    match ctx.ssh.run(&builder_target, &push_cmd, opts).await {
+        Ok(out) if out.exit_code == 0 => {
+            for item in to_push {
+                ctx.events.emit(PlutoEvent::HostPhase {
+                    host: item.host.clone(),
+                    phase: HostPhase::Built,
+                    detail: Some("cached in attic".to_string()),
+                });
+                outcome.succeeded.push(item.host);
+            }
+        }
+        Ok(out) => {
+            let reason = format!("attic push failed: {}", out.stderr.trim());
+            for item in to_push {
+                record_build_failure(ctx.events, outcome, &item.host, reason.clone());
+            }
+        }
+        Err(err) => {
+            for item in to_push {
+                record_build_failure(ctx.events, outcome, &item.host, err.to_string());
+            }
+        }
+    }
+}
+
+async fn run_on_target_builds(
+    ctx: &BuildContext<'_>,
+    items: &[BuildPlanItem],
+    outcome: &mut BuildOutcome,
+) {
+    let sem = Arc::new(Semaphore::new(ctx.concurrency.max(1)));
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut tasks = JoinSet::new();
+
+    for item in items.iter().cloned() {
+        let sem = Arc::clone(&sem);
+        let abort = Arc::clone(&abort);
+        let ssh = Arc::clone(&ctx.ssh);
+        let events = ctx.events.clone();
+        let run_id = ctx.run_id.to_string();
+        let fail_fast = ctx.fail_fast;
+
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore not closed");
+            if fail_fast && abort.load(Ordering::Relaxed) {
+                return (
+                    item.host,
+                    Err("aborted after prior build failure".to_string()),
+                );
+            }
+            let cdir = ssh.control_dir().to_path_buf();
+            let res = build_single_on_target(&ssh, &cdir, &item, &run_id, &events).await;
+            if res.is_err() && fail_fast {
+                abort.store(true, Ordering::Relaxed);
+            }
+            (item.host, res)
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((host, Ok(()))) => outcome.succeeded.push(host),
+            Ok((host, Err(err))) => record_build_failure(ctx.events, outcome, &host, err),
+            Err(err) => record_build_failure(ctx.events, outcome, "unknown", err.to_string()),
+        }
+    }
+}
+
+async fn build_single_on_target(
+    ssh: &SshClient,
+    control_dir: &Path,
+    item: &BuildPlanItem,
+    run_id: &str,
+    events: &EventSender,
+) -> Result<(), String> {
+    events.emit(PlutoEvent::HostPhase {
+        host: item.host.clone(),
+        phase: HostPhase::BuildingOnTarget,
+        detail: Some("copying derivation".to_string()),
+    });
+
+    let _ = ssh
+        .run(
+            &item.target,
+            "true",
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(20)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let ssh_opts = item.target.nix_ssh_opts(Some(control_dir));
+    let copy_args = vec![
+        "copy".to_string(),
+        "--derivation".to_string(),
+        "--no-check-sigs".to_string(),
+        "--to".to_string(),
+        item.target.ssh_ng_uri(),
+        item.drv_path.clone(),
+    ];
+    run_local_nix("nix", &copy_args, Some(&ssh_opts), &item.host)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    events.emit(PlutoEvent::HostPhase {
+        host: item.host.clone(),
+        phase: HostPhase::BuildingOnTarget,
+        detail: Some("realizing on host".to_string()),
+    });
+
+    let realise_cmd = build_realise_cmd(std::slice::from_ref(&item.drv_path), run_id, true);
+    let out = ssh
+        .run(
+            &item.target,
+            &realise_cmd,
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: None,
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let gc_cleanup = format!("rm -f /tmp/pluto-gcroot-{}-*", shell_quote(run_id));
+    let _ = ssh
+        .run(
+            &item.target,
+            &gc_cleanup,
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(15)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await;
+
+    if out.exit_code != 0 {
+        let msg = if out.stderr.trim().is_empty() {
+            format!("nix-store --realise exited with {}", out.exit_code)
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(msg);
+    }
+
+    events.emit(PlutoEvent::HostPhase {
+        host: item.host.clone(),
+        phase: HostPhase::Built,
+        detail: Some("built on target".to_string()),
+    });
+    Ok(())
+}
+
+async fn run_local_builds(
+    ctx: &BuildContext<'_>,
+    items: &[BuildPlanItem],
+    outcome: &mut BuildOutcome,
+) {
+    for item in items {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: item.host.clone(),
+            phase: HostPhase::Building,
+            detail: Some("local build".to_string()),
+        });
+    }
+
+    let drvs = dedup_strings(items.iter().map(|i| i.drv_path.as_str()));
+    let mut args = vec!["--realise".to_string()];
+    if !ctx.fail_fast {
+        args.push("--keep-going".to_string());
+    }
+    args.extend(drvs);
+
+    let err = run_local_nix("nix-store", &args, None, "local build")
+        .await
+        .err()
+        .map(|e| e.to_string());
+
+    for item in items {
+        if Path::new(&item.out_path).exists() {
+            ctx.events.emit(PlutoEvent::HostPhase {
+                host: item.host.clone(),
+                phase: HostPhase::Built,
+                detail: Some("built locally".to_string()),
+            });
+            outcome.succeeded.push(item.host.clone());
+        } else {
+            let reason = err
+                .clone()
+                .unwrap_or_else(|| "local build did not produce output".to_string());
+            record_build_failure(ctx.events, outcome, &item.host, reason);
+        }
+    }
+}
+
+/// Builds the remote `nix-store --realise` command with temporary indirect GC roots.
+pub fn build_realise_cmd(drvs: &[String], run_id: &str, fail_fast: bool) -> String {
+    let mut parts = vec!["nix-store".to_string(), "--realise".to_string()];
+    if !fail_fast {
+        parts.push("--keep-going".to_string());
+    }
+    let root = format!("/tmp/pluto-gcroot-{run_id}-root");
+    parts.push("--add-root".to_string());
+    parts.push(shell_quote(&root));
+    parts.push("--indirect".to_string());
+    for drv in drvs {
+        parts.push(shell_quote(drv));
+    }
+    parts.join(" ")
+}
+
+async fn verify_remote_out_paths(
+    ssh: &SshClient,
+    target: &SshTarget,
+    batch: &[BuildPlanItem],
+) -> BTreeSet<String> {
+    let checks: Vec<String> = batch
+        .iter()
+        .map(|i| {
+            let q = shell_quote(&i.out_path);
+            format!("[ -e {q} ] && printf '%s\\n' {q}")
+        })
+        .collect();
+    let cmd = checks.join("; ");
+    let Ok(out) = ssh
+        .run(
+            target,
+            &cmd,
+            SshExecOpts {
+                mode: SshMode::Multiplexed,
+                timeout: Some(Duration::from_secs(30)),
+                stream_logs: false,
+                privileged: false,
+            },
+        )
+        .await
+    else {
+        return BTreeSet::new();
+    };
+    out.stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+async fn run_local_nix(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+    context: &str,
+) -> Result<(), BuildError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(opts) = nix_sshopts {
+        cmd.env("NIX_SSHOPTS", opts);
+    }
+
+    let output = cmd.output().await.context(SpawnSnafu {
+        program: program.to_string(),
+    })?;
+    if !output.status.success() {
+        return Err(BuildError::CommandFailed {
+            program: program.to_string(),
+            context: context.to_string(),
+            code: output.status.code().unwrap_or(1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn run_local_capture(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+    context: &str,
+) -> Result<String, BuildError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(opts) = nix_sshopts {
+        cmd.env("NIX_SSHOPTS", opts);
+    }
+
+    let output = cmd.output().await.context(SpawnSnafu {
+        program: program.to_string(),
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && stdout.trim().is_empty() {
+        return Err(BuildError::CommandFailed {
+            program: program.to_string(),
+            context: context.to_string(),
+            code: output.status.code().unwrap_or(1),
+            stderr: stderr.trim().to_string(),
+        });
+    }
+    Ok(combine_logs(&stdout, &stderr))
+}
+
+fn combine_logs(stdout: &str, stderr: &str) -> String {
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (false, true) => stdout.to_string(),
+        (true, false) => stderr.to_string(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (true, true) => String::new(),
+    }
+}
+
+fn dedup_strings<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let set: BTreeSet<&'a str> = iter.collect();
+    set.into_iter().map(ToOwned::to_owned).collect()
+}
+
+fn record_build_failure(
+    events: &EventSender,
+    outcome: &mut BuildOutcome,
+    host: &str,
+    reason: String,
+) {
+    events.emit(PlutoEvent::HostPhase {
+        host: host.to_string(),
+        phase: HostPhase::Failed,
+        detail: Some(reason.clone()),
+    });
+    outcome.failed.insert(host.to_string(), reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MagicRollbackConfig;
+
+    fn sample_node(build_on_target: bool) -> NodeMeta {
+        NodeMeta {
+            enable: true,
+            host: "10.100.0.241".to_string(),
+            user: None,
+            port: 22,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
+            tags: Vec::new(),
+            wave: 0,
+            build_on_target,
+            system: "x86_64-linux".to_string(),
+            attic: None,
+            magic_rollback: MagicRollbackConfig {
+                enable: true,
+                confirm_timeout_secs: 60,
+                soak_secs: 10,
+            },
+            watch_units: Vec::new(),
+            checks: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_build_mode_with_cli_overrides() {
+        let mut target = TargetArgs::default();
+        assert_eq!(
+            BuildMode::resolve(&target, &sample_node(false)),
+            BuildMode::RemoteBuilderAttic
+        );
+        assert_eq!(
+            BuildMode::resolve(&target, &sample_node(true)),
+            BuildMode::BuildOnTarget
+        );
+
+        target.build_on_target = true;
+        assert_eq!(
+            BuildMode::resolve(&target, &sample_node(false)),
+            BuildMode::BuildOnTarget
+        );
+
+        target.local = true;
+        target.direct = true;
+        assert_eq!(
+            BuildMode::resolve(&target, &sample_node(true)),
+            BuildMode::LocalDirect
+        );
+    }
+
+    #[test]
+    fn builds_realise_command_with_keep_going_default() {
+        let drvs = vec!["/nix/store/a.drv".to_string(), "/nix/store/b.drv".to_string()];
+        let keep = build_realise_cmd(&drvs, "run-1", false);
+        assert!(keep.contains("--keep-going"));
+        assert!(keep.contains("--add-root '/tmp/pluto-gcroot-run-1-root' --indirect"));
+        assert!(keep.contains("'/nix/store/a.drv' '/nix/store/b.drv'"));
+
+        let fast = build_realise_cmd(&drvs, "run-1", true);
+        assert!(!fast.contains("--keep-going"));
+    }
+}
