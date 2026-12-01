@@ -1,0 +1,134 @@
+{
+  description = "NixOS fleet deployment tool for multi-repo hives";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "aarch64-darwin" "x86_64-darwin" "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+      plutoModule = import ./nix/module.nix;
+      mkHive = import ./nix/mkHive.nix { inherit plutoModule; };
+    in
+    {
+      nixosModules = {
+        default = plutoModule;
+        pluto = plutoModule;
+      };
+
+      lib = {
+        inherit mkHive;
+      };
+
+      packages = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          plutoPkg = pkgs.rustPlatform.buildRustPackage {
+            pname = "pluto";
+            version = "0.1.0";
+            src = self;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postInstall = ''
+              wrapProgram $out/bin/pluto \
+                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.nix-eval-jobs ]}
+            '';
+            meta = {
+              description = "NixOS fleet deployment tool for multi-repo hives";
+              mainProgram = "pluto";
+            };
+          };
+        in
+        {
+          default = plutoPkg;
+          pluto = plutoPkg;
+        }
+      );
+
+      devShells = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              pkgs.rustc
+              pkgs.cargo
+              pkgs.clippy
+              pkgs.rustfmt
+              pkgs.pkg-config
+              pkgs.nix-eval-jobs
+            ];
+          };
+        }
+      );
+
+      checks = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          lib = nixpkgs.lib;
+
+          multiHive = mkHive {
+            inherit nixpkgs self;
+            file = ./tests/fixtures/hive/hive.nix;
+          };
+
+          singleHive = mkHive {
+            inherit nixpkgs self;
+            file = ./tests/fixtures/single-builder.nix;
+          };
+
+          expectedRev = self.rev or self.dirtyRev or "dirty";
+
+          assertions = [
+            (multiHive.meta.name == "office-edge")
+            (multiHive.meta.builder.x86_64-linux == "ssh://builder-x86.vpn.internal")
+            (multiHive.meta.builder.aarch64-linux == "ssh://builder-arm.vpn.internal")
+            (multiHive.meta.attic.cache == "fleet")
+            (multiHive.meta.rollout.concurrency == 8)
+            (multiHive.meta.rollout.canaryMaxFailures == 0)
+            (multiHive.meta.rollout.waveMaxFailures == 1)
+
+            (singleHive.meta.name == "single-builder")
+            (singleHive.meta.builder == "ssh://builder.vpn.internal")
+            (singleHive.nodeMeta.web-01.host == "web-01")
+            (singleHive.nodeMeta.web-01.user == null)
+            (singleHive.nodeMeta.web-01.wave == 1)
+
+            (multiHive.nodeMeta.raspi-01.system == "aarch64-linux")
+            (multiHive.nodeMeta.raspi-01.buildOnTarget == true)
+            (multiHive.nodeMeta.raspi-01.magicRollback.confirmTimeoutSecs == 120)
+            (multiHive.nodeMeta.raspi-01.wave == 0)
+            (multiHive.nodeMeta.raspi-01.user == null)
+
+            (multiHive.nodeMeta.nuc-01.system == "x86_64-linux")
+            (multiHive.nodeMeta.nuc-01.checks.api-ready.type == "http")
+            (multiHive.nodeMeta.nuc-01.checks.api-ready.origin == "remote")
+            (multiHive.nodeMeta.nuc-01.watchUnits == [ "my-api.service" ])
+
+            (multiHive.nixosConfigurations.nuc-01.config.environment.etc."pluto-peer".text == "vm-01.vpn.internal")
+            (multiHive.nixosConfigurations.nuc-01.config.nix.settings.extra-substituters == [ "https://attic.vpn.internal/fleet" ])
+            (multiHive.nixosConfigurations.nuc-01.config.nix.settings.extra-trusted-public-keys == [ "fleet:ABC123DEF456=" ])
+            (multiHive.nixosConfigurations.nuc-01.config.system.configurationRevision == expectedRev)
+
+            (multiHive.jobs.vm-01.drvPath == multiHive.nixosConfigurations.vm-01.config.system.build.toplevel.drvPath)
+            (multiHive.jobs.vm-01.outPath == multiHive.nixosConfigurations.vm-01.config.system.build.toplevel.outPath)
+            (multiHive.jobs.raspi-01.system == "aarch64-linux")
+          ];
+
+          allOk = lib.all (x: x) assertions;
+        in
+        {
+          hive-eval =
+            if !allOk then
+              throw "pluto hive-eval check failed"
+            else
+              pkgs.runCommand "pluto-hive-eval-check" { } ''
+                echo "hive-eval ok (${toString (builtins.length assertions)} assertions)" > $out
+              '';
+        }
+      );
+    };
+}
