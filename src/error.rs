@@ -24,6 +24,12 @@ pub enum PlutoError {
     #[snafu(display("{source}"))]
     Ops { source: OpsError },
 
+    #[snafu(display("{source}"))]
+    Build { source: BuildError },
+
+    #[snafu(display("{source}"))]
+    Activate { source: ActivateError },
+
     #[snafu(display("{count} host(s) failed"))]
     HostFailures { count: usize },
 
@@ -43,6 +49,8 @@ impl PlutoError {
             | Self::Eval { .. }
             | Self::UnimplementedCommand { .. } => 2,
             Self::Ops { source } => source.exit_code(),
+            Self::Build { source } => source.exit_code(),
+            Self::Activate { source } => source.exit_code(),
             Self::Ssh { .. } | Self::Event { .. } | Self::HostFailures { .. } => 1,
             Self::Interrupted => 130,
         }
@@ -82,6 +90,18 @@ impl From<EventError> for PlutoError {
 impl From<OpsError> for PlutoError {
     fn from(source: OpsError) -> Self {
         Self::Ops { source }
+    }
+}
+
+impl From<BuildError> for PlutoError {
+    fn from(source: BuildError) -> Self {
+        Self::Build { source }
+    }
+}
+
+impl From<ActivateError> for PlutoError {
+    fn from(source: ActivateError) -> Self {
+        Self::Activate { source }
     }
 }
 
@@ -246,5 +266,107 @@ impl OpsError {
             }
             Self::LockHeld { .. } => 3,
         }
+    }
+}
+
+/// Errors encountered during closure building and store transfers.
+#[derive(Debug, Snafu)]
+#[snafu(module(build), visibility(pub))]
+pub enum BuildError {
+    #[snafu(display("no remote builder configured for host '{host}' ({system})"))]
+    MissingBuilder { host: String, system: String },
+
+    #[snafu(display("no attic cache configured for host '{host}'"))]
+    MissingAtticConfig { host: String },
+
+    #[snafu(display("invalid builder SSH URI '{uri}'"))]
+    InvalidBuilderUri { uri: String },
+
+    #[snafu(display("failed to spawn '{program}': {source}"))]
+    Spawn {
+        program: String,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("'{program}' failed during {context} (exit {code}): {stderr}"))]
+    CommandFailed {
+        program: String,
+        context: String,
+        code: i32,
+        stderr: String,
+    },
+
+    #[snafu(display("{source}"))]
+    Ssh { source: SshError },
+}
+
+impl BuildError {
+    /// Returns the CLI exit code for this build error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingBuilder { .. }
+            | Self::MissingAtticConfig { .. }
+            | Self::InvalidBuilderUri { .. } => 2,
+            Self::Spawn { .. } | Self::CommandFailed { .. } | Self::Ssh { .. } => 1,
+        }
+    }
+}
+
+impl From<SshError> for BuildError {
+    fn from(source: SshError) -> Self {
+        Self::Ssh { source }
+    }
+}
+
+/// Errors encountered during remote host activation, checks, and rollback.
+#[derive(Debug, Snafu)]
+#[snafu(module(activate), visibility(pub))]
+pub enum ActivateError {
+    #[snafu(display("host '{host}' is locked by {holder}"))]
+    LockHeld { host: String, holder: String },
+
+    #[snafu(display(
+        "insufficient space on /boot for '{host}': {avail_kib} KiB free, need {required_kib} KiB"
+    ))]
+    InsufficientBootSpace {
+        host: String,
+        avail_kib: u64,
+        required_kib: u64,
+    },
+
+    #[snafu(display("failed to arm watchdog on '{host}': {detail}"))]
+    WatchdogArmFailed { host: String, detail: String },
+
+    #[snafu(display("activation failed on '{host}': {detail}"))]
+    ActivationFailed { host: String, detail: String },
+
+    #[snafu(display("rollback failed on '{host}': {detail}"))]
+    RollbackFailed { host: String, detail: String },
+
+    #[snafu(display("could not resolve target generation on '{host}': {detail}"))]
+    GenerationNotFound { host: String, detail: String },
+
+    #[snafu(display("{source}"))]
+    Ssh { source: SshError },
+}
+
+impl ActivateError {
+    /// Returns the CLI exit code for this activation error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::LockHeld { .. } => 3,
+            Self::InsufficientBootSpace { .. }
+            | Self::WatchdogArmFailed { .. }
+            | Self::ActivationFailed { .. }
+            | Self::RollbackFailed { .. }
+            | Self::GenerationNotFound { .. }
+            | Self::Ssh { .. } => 1,
+        }
+    }
+}
+
+impl From<SshError> for ActivateError {
+    fn from(source: SshError) -> Self {
+        Self::Ssh { source }
     }
 }
