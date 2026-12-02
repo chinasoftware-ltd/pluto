@@ -249,7 +249,10 @@ async fn collect_status_jobs(
 ) -> Result<(String, String, usize, Vec<ProbeJob>), PlutoError> {
     if !all_hives {
         let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
-        let node_meta = ctx.evaluator.load_node_meta(flake_ref).await?;
+        let (_, node_meta) = ctx
+            .evaluator
+            .load_node_meta_for_selector(flake_ref, selector)
+            .await?;
         let jobs = selector
             .filter(&node_meta)
             .into_iter()
@@ -276,7 +279,10 @@ async fn collect_status_jobs(
     for alias in ctx.user_config.hives.keys() {
         let href = ctx.user_config.resolve_hive(Some(alias))?;
         let hive_meta = ctx.evaluator.load_hive_meta(&href.flake_ref).await?;
-        let node_meta = ctx.evaluator.load_node_meta(&href.flake_ref).await?;
+        let (_, node_meta) = ctx
+            .evaluator
+            .load_node_meta_for_selector(&href.flake_ref, selector)
+            .await?;
         max_concurrency = max_concurrency.max(hive_meta.rollout.concurrency);
         for (name, meta) in selector.filter(&node_meta) {
             let display_name = format!("{alias}/{name}");

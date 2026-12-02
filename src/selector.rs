@@ -55,6 +55,23 @@ impl HostSelector {
         Ok(selector)
     }
 
+    /// Returns true when candidate host names can be pruned before evaluating full `nodeMeta`.
+    pub fn can_prefilter_by_name(&self) -> bool {
+        !self.exclude_hosts.is_empty()
+            || (!self.include_hosts.is_empty() && self.include_tags.is_empty())
+    }
+
+    /// Evaluates host-name-only inclusion/exclusion rules so unrelated hosts can skip evaluation.
+    pub fn matches_name_prefilter(&self, name: &str) -> bool {
+        if self.exclude_hosts.iter().any(|m| m.is_match(name)) {
+            return false;
+        }
+        if !self.include_hosts.is_empty() && self.include_tags.is_empty() {
+            return self.include_hosts.iter().any(|m| m.is_match(name));
+        }
+        true
+    }
+
     /// Returns true if the host is enabled and matches all configured filters.
     pub fn matches(&self, name: &str, meta: &NodeMeta) -> bool {
         if !meta.enable {
@@ -123,7 +140,7 @@ mod tests {
             enable,
             host: "host.internal".to_string(),
             user: None,
-            port: 22,
+            port: None,
             proxy_jump: None,
             ssh_opts: Vec::new(),
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
@@ -188,6 +205,30 @@ mod tests {
         let nodes = sample_nodes();
         let sel = HostSelector::parse(&["@prod".to_string()], &[1]).unwrap();
         assert_eq!(names(sel.filter(&nodes)), vec!["web-01", "web-02"]);
+    }
+
+    #[test]
+    fn prefilters_by_host_name_when_safe() {
+        let host_only = HostSelector::parse(&["web-*".to_string()], &[1]).unwrap();
+        assert!(host_only.can_prefilter_by_name());
+        assert!(host_only.matches_name_prefilter("web-01"));
+        assert!(!host_only.matches_name_prefilter("raspi-01"));
+
+        let excl_only = HostSelector::parse(&["!broken-01".to_string()], &[]).unwrap();
+        assert!(excl_only.can_prefilter_by_name());
+        assert!(!excl_only.matches_name_prefilter("broken-01"));
+        assert!(excl_only.matches_name_prefilter("web-01"));
+
+        let tag_only = HostSelector::parse(&["@prod".to_string()], &[]).unwrap();
+        assert!(!tag_only.can_prefilter_by_name());
+
+        let tag_and_host = HostSelector::parse(&["@prod,raspi-01".to_string()], &[]).unwrap();
+        assert!(!tag_and_host.can_prefilter_by_name());
+
+        let tag_with_excl = HostSelector::parse(&["@prod,!broken-01".to_string()], &[]).unwrap();
+        assert!(tag_with_excl.can_prefilter_by_name());
+        assert!(!tag_with_excl.matches_name_prefilter("broken-01"));
+        assert!(tag_with_excl.matches_name_prefilter("web-01"));
     }
 
     #[test]

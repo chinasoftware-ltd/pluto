@@ -42,17 +42,19 @@ struct EvalPlanHost<'a> {
 
 /// Runs fast offline `--eval-only` diff output without probing target hosts.
 pub async fn run_diff_eval_only(target: &TargetArgs, flake_ref: &str) -> Result<(), PlutoError> {
-    let evaluator = NixEvaluator::new();
-    let hive_meta = evaluator.load_hive_meta(flake_ref).await?;
-    let node_meta = evaluator.load_node_meta(flake_ref).await?;
-
+    let evaluator = NixEvaluator::from_target(target);
     let selector = HostSelector::parse(&target.on, &target.wave)?;
+    let hive_meta = evaluator.load_hive_meta(flake_ref).await?;
+    let (total_hosts, node_meta) = evaluator
+        .load_node_meta_for_selector(flake_ref, &selector)
+        .await?;
+
     let selected = selector.filter(&node_meta);
 
     let waves = group_eval_by_wave(target, &hive_meta, &selected);
     let output = EvalPlanOutput {
         hive: &hive_meta.name,
-        total_hosts: node_meta.len(),
+        total_hosts,
         selected_hosts: selected.len(),
         waves,
     };
@@ -93,7 +95,7 @@ fn resolve_eval_build_mode<'a>(
     hive_meta: &'a HiveMeta,
     meta: &NodeMeta,
 ) -> (&'static str, Option<&'a str>) {
-    if target.local && target.direct {
+    if target.build_local {
         return ("local-direct", None);
     }
     if target.build_on_target || meta.build_on_target {
@@ -202,9 +204,12 @@ pub async fn run_diff(
     args: &DiffArgs,
 ) -> Result<(), PlutoError> {
     let started = Instant::now();
-    let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
-    let node_meta = ctx.evaluator.load_node_meta(flake_ref).await?;
     let selector = HostSelector::parse(&ctx.target.on, &ctx.target.wave)?;
+    let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
+    let (_, node_meta) = ctx
+        .evaluator
+        .load_node_meta_for_selector(flake_ref, &selector)
+        .await?;
     let selected = selector.filter(&node_meta);
     let git_rev = resolve_git_rev(flake_ref);
 

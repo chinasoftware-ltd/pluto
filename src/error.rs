@@ -323,13 +323,22 @@ impl OpsError {
 #[derive(Debug, Snafu)]
 #[snafu(module(build), visibility(pub))]
 pub enum BuildError {
-    #[snafu(display("no remote builder configured for host '{host}' ({system})"))]
+    #[snafu(display(
+        "no build target configured for host '{host}': set meta.builder and meta.attic, enable deployment.buildOnTarget = true, or pass --build-on-target or --build-local"
+    ))]
+    MissingBuildConfig { host: String },
+
+    #[snafu(display(
+        "no remote builder configured for host '{host}' ({system}): set meta.builder, enable deployment.buildOnTarget = true, or pass --build-on-target or --build-local"
+    ))]
     MissingBuilder { host: String, system: String },
 
-    #[snafu(display("no attic cache configured for host '{host}'"))]
+    #[snafu(display(
+        "no attic cache configured for host '{host}': set meta.attic, enable deployment.buildOnTarget = true, or pass --build-on-target or --build-local"
+    ))]
     MissingAtticConfig { host: String },
 
-    #[snafu(display("invalid builder SSH URI '{uri}'"))]
+    #[snafu(display("invalid builder SSH target '{uri}'"))]
     InvalidBuilderUri { uri: String },
 
     #[snafu(display("failed to spawn '{program}': {source}"))]
@@ -354,7 +363,8 @@ impl BuildError {
     /// Returns the CLI exit code for this build error.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::MissingBuilder { .. }
+            Self::MissingBuildConfig { .. }
+            | Self::MissingBuilder { .. }
             | Self::MissingAtticConfig { .. }
             | Self::InvalidBuilderUri { .. } => 2,
             Self::Spawn { .. } | Self::CommandFailed { .. } | Self::Ssh { .. } => 1,

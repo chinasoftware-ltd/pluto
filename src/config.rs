@@ -342,6 +342,7 @@ impl BuilderConfig {
 pub struct AtticConfig {
     pub endpoint: String,
     pub cache: String,
+    #[serde(default)]
     pub public_key: Option<String>,
 }
 
@@ -354,7 +355,7 @@ pub struct RolloutConfig {
     pub wave_max_failures: usize,
 }
 
-/// Per-host Pluto metadata evaluated from `.#deployHive.nodeMeta` or job `meta.pluto`.
+/// Per-host deployment metadata evaluated from `.#deployHive.nodeMeta`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeMeta {
@@ -362,7 +363,8 @@ pub struct NodeMeta {
     pub enable: bool,
     pub host: String,
     pub user: Option<String>,
-    pub port: u16,
+    #[serde(default)]
+    pub port: Option<u16>,
     #[serde(default)]
     pub proxy_jump: Option<String>,
     #[serde(default)]
@@ -402,7 +404,7 @@ pub struct MagicRollbackConfig {
     pub soak_secs: u64,
 }
 
-/// Health check declared under `pluto.checks.<name>`.
+/// Health check declared under `deployment.checks.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckConfig {
@@ -623,7 +625,7 @@ office = "/opt/hives/office-local"
                 "enable": true,
                 "host": "nuc-01.vpn.internal",
                 "user": null,
-                "port": 22,
+                "port": null,
                 "tags": ["canary", "nuc"],
                 "wave": 0,
                 "buildOnTarget": false,
@@ -646,6 +648,7 @@ office = "/opt/hives/office-local"
         .unwrap();
 
         assert_eq!(node.user, None);
+        assert_eq!(node.port, None);
         assert_eq!(node.wave, 0);
         assert_eq!(node.checks["api-ready"].kind, CheckKind::Http);
         assert_eq!(node.checks["api-ready"].origin, CheckOrigin::Remote);

@@ -151,7 +151,7 @@ async fn run_with_bus(
         UiMode::Json => run_event_consumer(rx, OutputMode::Json, no_color, recorder),
     };
 
-    let evaluator = NixEvaluator::new();
+    let evaluator = NixEvaluator::from_target(&cli.target);
     let op_result = {
         let ctx = OpsContext {
             target: &cli.target,

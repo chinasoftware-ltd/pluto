@@ -24,7 +24,7 @@ pub struct SshTarget {
     pub name: String,
     pub host: String,
     pub user: Option<String>,
-    pub port: u16,
+    pub port: Option<u16>,
     pub proxy_jump: Option<String>,
     pub ssh_opts: Vec<String>,
 }
@@ -67,48 +67,66 @@ impl SshTarget {
         opts.extend(self.ssh_opts.iter().cloned());
         opts.join(" ")
     }
+
+    pub(crate) fn enrich_stderr(&self, exit_code: i32, privileged: bool, mut stderr: String) -> String {
+        if exit_code == 255 && stderr.contains("Host key verification failed") {
+            let dest = self.destination();
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!(
+                "hint: run 'ssh {dest}' once to accept the host key, or add deployment.sshOpts = [ \"-o\" \"StrictHostKeyChecking=accept-new\" ]"
+            ));
+        } else if privileged
+            && exit_code != 0
+            && (stderr.contains("sudo: a password is required")
+                || stderr.contains("sudo: no tty present"))
+        {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(
+                "hint: configure passwordless sudo on the target (security.sudo.wheelNeedsPassword = false) or connect with deployment.user = \"root\"",
+            );
+        }
+        stderr
+    }
 }
 
-/// Parses an `ssh://` or `ssh-ng://` builder URI into an `SshTarget`.
+/// Parses a builder SSH target (`ssh://`, `ssh-ng://`, or plain `[user@]host[:port]` / SSH alias).
 pub fn parse_ssh_uri(uri: &str) -> Result<SshTarget, BuildError> {
+    let invalid = || BuildError::InvalidBuilderUri {
+        uri: uri.to_string(),
+    };
     let trimmed = uri.trim();
-    let rest = trimmed
-        .strip_prefix("ssh-ng://")
-        .or_else(|| trimmed.strip_prefix("ssh://"))
-        .ok_or_else(|| BuildError::InvalidBuilderUri {
-            uri: uri.to_string(),
-        })?;
+    if trimmed.is_empty() {
+        return Err(invalid());
+    }
+
+    let rest = if let Some(after) = trimmed.strip_prefix("ssh-ng://") {
+        after
+    } else if let Some(after) = trimmed.strip_prefix("ssh://") {
+        after
+    } else if trimmed.contains("://") {
+        return Err(invalid());
+    } else {
+        trimmed
+    };
+
     let host_port = rest.split('/').next().unwrap_or("");
-    if host_port.is_empty() {
-        return Err(BuildError::InvalidBuilderUri {
-            uri: uri.to_string(),
-        });
+    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+        return Err(invalid());
     }
 
     let (user, authority) = match host_port.split_once('@') {
         Some((u, a)) if !u.is_empty() && !a.is_empty() => (Some(u.to_string()), a),
-        Some(_) => {
-            return Err(BuildError::InvalidBuilderUri {
-                uri: uri.to_string(),
-            });
-        }
+        Some(_) => return Err(invalid()),
         None => (None, host_port),
     };
 
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && !h.contains(']') => {
-            let parsed = p.parse::<u16>().map_err(|_| BuildError::InvalidBuilderUri {
-                uri: uri.to_string(),
-            })?;
-            (h.to_string(), parsed)
-        }
-        _ => (authority.trim_matches(['[', ']']).to_string(), 22),
-    };
-
+    let (host, port) = split_host_port(authority).ok_or_else(invalid)?;
     if host.is_empty() {
-        return Err(BuildError::InvalidBuilderUri {
-            uri: uri.to_string(),
-        });
+        return Err(invalid());
     }
 
     Ok(SshTarget {
@@ -119,6 +137,28 @@ pub fn parse_ssh_uri(uri: &str) -> Result<SshTarget, BuildError> {
         proxy_jump: None,
         ssh_opts: Vec::new(),
     })
+}
+
+fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (bracketed, tail) = after_open.split_once(']')?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        return Some((bracketed.to_string(), port));
+    }
+
+    if authority.matches(':').count() == 1 {
+        let (h, p) = authority.split_once(':')?;
+        if h.is_empty() {
+            return None;
+        }
+        return Some((h.to_string(), Some(p.parse::<u16>().ok()?)));
+    }
+
+    Some((authority.to_string(), None))
 }
 
 /// Connection mode for an SSH invocation.
@@ -391,10 +431,13 @@ impl SshClient {
                 host: target.name.clone(),
             })?;
 
+        let exit_code = status.code().unwrap_or(1);
+        let stderr = target.enrich_stderr(exit_code, opts.privileged, stderr_text);
+
         Ok(SshOutput {
-            exit_code: status.code().unwrap_or(1),
+            exit_code,
             stdout: stdout_text,
-            stderr: stderr_text,
+            stderr,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -454,9 +497,12 @@ fn ssh_option_args(
     mode: SshMode,
     control_dir: Option<&Path>,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-p".to_string(),
-        target.port.to_string(),
+    let mut args = Vec::new();
+    if let Some(port) = target.port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    args.extend([
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
@@ -465,7 +511,7 @@ fn ssh_option_args(
         "ServerAliveInterval=15".to_string(),
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
-    ];
+    ]);
 
     match mode {
         SshMode::Multiplexed => {
@@ -555,17 +601,19 @@ mod tests {
             name: "nuc-01".to_string(),
             host: "nuc-01.vpn.internal".to_string(),
             user: None,
-            port: 22,
+            port: None,
             proxy_jump: None,
             ssh_opts: Vec::new(),
         };
         assert_eq!(no_user.destination(), "nuc-01.vpn.internal");
+        let default_args = build_ssh_args(&no_user, SshMode::Fresh, None, "true");
+        assert!(!default_args.contains(&"-p".to_string()));
 
         let with_user = SshTarget {
             name: "nuc-01".to_string(),
             host: "nuc-01.vpn.internal".to_string(),
             user: Some("root".to_string()),
-            port: 2222,
+            port: Some(2222),
             proxy_jump: None,
             ssh_opts: Vec::new(),
         };
@@ -578,12 +626,14 @@ mod tests {
             name: "raspi-01".to_string(),
             host: "10.0.0.5".to_string(),
             user: Some("ops".to_string()),
-            port: 2222,
+            port: Some(2222),
             proxy_jump: Some("root@jump.example.com".to_string()),
             ssh_opts: vec!["-o".to_string(), "StrictHostKeyChecking=accept-new".to_string()],
         };
         let control_dir = Path::new("/tmp/pluto-999-0");
         let mux = build_ssh_args(&target, SshMode::Multiplexed, Some(control_dir), "uname -a");
+        assert!(mux.contains(&"-p".to_string()));
+        assert!(mux.contains(&"2222".to_string()));
         assert!(mux.contains(&"ControlMaster=auto".to_string()));
         let cp = mux
             .iter()
@@ -624,7 +674,7 @@ mod tests {
             name: "vm-01".to_string(),
             host: "10.100.0.241".to_string(),
             user: Some("ops".to_string()),
-            port: 2222,
+            port: Some(2222),
             proxy_jump: Some("root@jump.internal".to_string()),
             ssh_opts: vec!["-o".to_string(), "StrictHostKeyChecking=accept-new".to_string()],
         };
@@ -638,14 +688,47 @@ mod tests {
         let parsed = parse_ssh_uri("ssh://builder@build.internal:2202").unwrap();
         assert_eq!(parsed.user.as_deref(), Some("builder"));
         assert_eq!(parsed.host, "build.internal");
-        assert_eq!(parsed.port, 2202);
+        assert_eq!(parsed.port, Some(2202));
 
         let parsed_ng = parse_ssh_uri("ssh-ng://build.internal").unwrap();
         assert_eq!(parsed_ng.user, None);
         assert_eq!(parsed_ng.host, "build.internal");
-        assert_eq!(parsed_ng.port, 22);
+        assert_eq!(parsed_ng.port, None);
+
+        let parsed_alias = parse_ssh_uri("my-builder").unwrap();
+        assert_eq!(parsed_alias.user, None);
+        assert_eq!(parsed_alias.host, "my-builder");
+        assert_eq!(parsed_alias.port, None);
+
+        let parsed_user_host = parse_ssh_uri("root@10.100.0.240:2222").unwrap();
+        assert_eq!(parsed_user_host.user.as_deref(), Some("root"));
+        assert_eq!(parsed_user_host.host, "10.100.0.240");
+        assert_eq!(parsed_user_host.port, Some(2222));
+
+        let parsed_ipv6 = parse_ssh_uri("ssh://[2001:db8::1]:2222").unwrap();
+        assert_eq!(parsed_ipv6.host, "2001:db8::1");
+        assert_eq!(parsed_ipv6.port, Some(2222));
 
         assert!(parse_ssh_uri("https://example.com").is_err());
         assert!(parse_ssh_uri("ssh://").is_err());
+        assert!(parse_ssh_uri("").is_err());
+    }
+
+    #[test]
+    fn adds_onboarding_hints_on_host_key_and_sudo_errors() {
+        let target = SshTarget {
+            name: "vm-01".to_string(),
+            host: "10.100.0.241".to_string(),
+            user: Some("ops".to_string()),
+            port: None,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
+        };
+
+        let hk = target.enrich_stderr(255, false, "Host key verification failed.".into());
+        assert!(hk.contains("hint: run 'ssh ops@10.100.0.241'"));
+
+        let sudo = target.enrich_stderr(1, true, "sudo: a password is required".into());
+        assert!(sudo.contains("security.sudo.wheelNeedsPassword = false"));
     }
 }

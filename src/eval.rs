@@ -6,8 +6,10 @@ use snafu::ResultExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::cli::TargetArgs;
 use crate::config::{HiveMeta, NodeMeta};
 use crate::error::{EvalError, ParseJsonSnafu, SpawnSnafu};
+use crate::selector::HostSelector;
 
 /// Options controlling `nix-eval-jobs` execution.
 #[derive(Debug, Clone)]
@@ -115,6 +117,15 @@ impl NixEvaluator {
         Self::default()
     }
 
+    /// Creates an evaluator configured from global CLI flags (including `-v` / `--show-trace`).
+    pub fn from_target(target: &TargetArgs) -> Self {
+        let mut extra_nix_args = Vec::new();
+        if target.show_trace || target.verbose > 0 {
+            extra_nix_args.push("--show-trace".to_string());
+        }
+        Self { extra_nix_args }
+    }
+
     /// Evaluates `.#deployHive.meta` as JSON.
     pub async fn load_hive_meta(&self, flake_ref: &str) -> Result<HiveMeta, EvalError> {
         let attr = format!("{flake_ref}#deployHive.meta");
@@ -130,6 +141,47 @@ impl NixEvaluator {
         let attr = format!("{flake_ref}#deployHive.nodeMeta");
         let stdout = self.run_nix_eval(&attr).await?;
         serde_json::from_str(&stdout).context(ParseJsonSnafu { context: attr })
+    }
+
+    /// Evaluates `.#deployHive.nodeMeta` for matching hosts, returning `(total_hosts, evaluated)`.
+    pub async fn load_node_meta_for_selector(
+        &self,
+        flake_ref: &str,
+        selector: &HostSelector,
+    ) -> Result<(usize, BTreeMap<String, NodeMeta>), EvalError> {
+        if !selector.can_prefilter_by_name() {
+            let meta = self.load_node_meta(flake_ref).await?;
+            return Ok((meta.len(), meta));
+        }
+
+        let attr = format!("{flake_ref}#deployHive.nodeMeta");
+        let names_stdout = self
+            .run_nix_eval_with_apply(&attr, Some("builtins.attrNames"))
+            .await?;
+        let all_names: Vec<String> =
+            serde_json::from_str(&names_stdout).context(ParseJsonSnafu {
+                context: format!("{attr} (attrNames)"),
+            })?;
+        let total = all_names.len();
+        let candidates: Vec<String> = all_names
+            .into_iter()
+            .filter(|name| selector.matches_name_prefilter(name))
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok((total, BTreeMap::new()));
+        }
+        if candidates.len() == total {
+            let meta = self.load_node_meta(flake_ref).await?;
+            return Ok((total, meta));
+        }
+
+        let select_expr = build_select_expr(&candidates)?;
+        let stdout = self
+            .run_nix_eval_with_apply(&attr, Some(&select_expr))
+            .await?;
+        let meta = serde_json::from_str(&stdout).context(ParseJsonSnafu { context: attr })?;
+        Ok((total, meta))
     }
 
     /// Evaluates selected host system derivations in a single `nix-eval-jobs` pass.
@@ -204,20 +256,35 @@ impl NixEvaluator {
     }
 
     async fn run_nix_eval(&self, attr: &str) -> Result<String, EvalError> {
+        self.run_nix_eval_with_apply(attr, None).await
+    }
+
+    async fn run_nix_eval_with_apply(
+        &self,
+        attr: &str,
+        apply_expr: Option<&str>,
+    ) -> Result<String, EvalError> {
         let mut cmd = Command::new("nix");
-        cmd.arg("eval")
-            .arg("--json")
-            .args(&self.extra_nix_args)
-            .arg(attr);
+        cmd.arg("eval").arg("--json");
+        if let Some(expr) = apply_expr {
+            cmd.arg("--apply").arg(expr);
+        }
+        cmd.args(&self.extra_nix_args).arg(attr);
         let output = cmd.output().await.context(SpawnSnafu {
             program: "nix".to_string(),
         })?;
 
         if !output.status.success() {
+            let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.contains("does not provide attribute") && stderr.contains("deployHive") {
+                stderr.push_str(
+                    "\nhint: export 'deployHive = pluto.lib.mkHive ...;' in your flake.nix",
+                );
+            }
             return Err(EvalError::CommandFailed {
                 program: "nix eval".to_string(),
                 code: output.status.code().unwrap_or(1),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                stderr,
             });
         }
 
@@ -228,6 +295,30 @@ impl NixEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enables_show_trace_from_verbose_or_explicit_flag() {
+        let default_eval = NixEvaluator::from_target(&TargetArgs::default());
+        assert!(default_eval.extra_nix_args.is_empty());
+
+        let verbose_target = TargetArgs {
+            verbose: 1,
+            ..TargetArgs::default()
+        };
+        assert_eq!(
+            NixEvaluator::from_target(&verbose_target).extra_nix_args,
+            vec!["--show-trace"]
+        );
+
+        let trace_target = TargetArgs {
+            show_trace: true,
+            ..TargetArgs::default()
+        };
+        assert_eq!(
+            NixEvaluator::from_target(&trace_target).extra_nix_args,
+            vec!["--show-trace"]
+        );
+    }
 
     #[test]
     fn parses_real_eval_job_line_with_null_meta() {

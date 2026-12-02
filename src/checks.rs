@@ -256,7 +256,7 @@ pub async fn verify_systemd_post_soak(
     Ok(outcomes)
 }
 
-/// Runs all custom `pluto.checks` configured for a host and emits `HostCheckResult` events.
+/// Runs all custom `deployment.checks` configured for a host and emits `HostCheckResult` events.
 pub async fn run_custom_checks(
     ssh: &SshClient,
     target: &SshTarget,

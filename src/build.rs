@@ -28,7 +28,7 @@ pub enum BuildMode {
 impl BuildMode {
     /// Resolves the effective build mode from CLI overrides and host metadata.
     pub fn resolve(target: &TargetArgs, node: &NodeMeta) -> Self {
-        if target.local && target.direct {
+        if target.build_local {
             Self::LocalDirect
         } else if target.build_on_target || node.build_on_target {
             Self::BuildOnTarget
@@ -182,9 +182,25 @@ pub async fn fetch_build_log(
     drv_path: &str,
 ) -> Result<String, BuildError> {
     match mode {
-        BuildMode::LocalDirect => run_local_capture("nix", &["log".into(), drv_path.into()], None, &target.name).await,
+        BuildMode::LocalDirect => {
+            run_local_capture(
+                "nix",
+                &[
+                    "log".into(),
+                    "--extra-experimental-features".into(),
+                    "nix-command".into(),
+                    drv_path.into(),
+                ],
+                None,
+                &target.name,
+            )
+            .await
+        }
         BuildMode::BuildOnTarget => {
-            let cmd = format!("nix log {}", shell_quote(drv_path));
+            let cmd = format!(
+                "nix log --extra-experimental-features nix-command {}",
+                shell_quote(drv_path)
+            );
             let opts = SshExecOpts {
                 mode: SshMode::Multiplexed,
                 timeout: Some(Duration::from_secs(30)),
@@ -200,7 +216,10 @@ pub async fn fetch_build_log(
                 system: String::new(),
             })?;
             let builder = spec.to_ssh_target()?;
-            let cmd = format!("nix log {}", shell_quote(drv_path));
+            let cmd = format!(
+                "nix log --extra-experimental-features nix-command {}",
+                shell_quote(drv_path)
+            );
             let opts = SshExecOpts {
                 mode: SshMode::Multiplexed,
                 timeout: Some(Duration::from_secs(30)),
@@ -218,16 +237,16 @@ async fn run_remote_builder_batches(
     items: &[BuildPlanItem],
     outcome: &mut BuildOutcome,
 ) {
-    let Some(attic) = &ctx.hive_meta.attic else {
+    if ctx.hive_meta.builder.is_none() && ctx.hive_meta.attic.is_none() {
         for item in items {
-            let err = BuildError::MissingAtticConfig {
+            let err = BuildError::MissingBuildConfig {
                 host: item.host.clone(),
             }
             .to_string();
             record_build_failure(ctx.events, outcome, &item.host, err);
         }
         return;
-    };
+    }
 
     let mut by_builder: BTreeMap<BuilderSpec, Vec<BuildPlanItem>> = BTreeMap::new();
     for item in items {
@@ -245,8 +264,22 @@ async fn run_remote_builder_batches(
             record_build_failure(ctx.events, outcome, &item.host, err);
             continue;
         };
+
+        if ctx.hive_meta.attic.is_none() {
+            let err = BuildError::MissingAtticConfig {
+                host: item.host.clone(),
+            }
+            .to_string();
+            record_build_failure(ctx.events, outcome, &item.host, err);
+            continue;
+        }
+
         by_builder.entry(spec.clone()).or_default().push(item.clone());
     }
+
+    let Some(attic) = &ctx.hive_meta.attic else {
+        return;
+    };
 
     for (spec, batch) in by_builder {
         if ctx.fail_fast && !outcome.failed.is_empty() {
@@ -647,14 +680,27 @@ pub(crate) async fn run_local_nix(
         program: program.to_string(),
     })?;
     if !output.status.success() {
+        let stderr = enrich_nix_stderr(String::from_utf8_lossy(&output.stderr).trim().to_string());
         return Err(BuildError::CommandFailed {
             program: program.to_string(),
             context: context.to_string(),
             code: output.status.code().unwrap_or(1),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            stderr,
         });
     }
     Ok(())
+}
+
+fn enrich_nix_stderr(mut stderr: String) -> String {
+    if stderr.contains("lacks a signature") || stderr.contains("is not trusted") {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(
+            "hint: add your SSH user to nix.settings.trusted-users on the target/builder (or connect as root)",
+        );
+    }
+    stderr
 }
 
 pub(crate) async fn run_local_capture(
@@ -751,7 +797,7 @@ mod tests {
             enable: true,
             host: "10.100.0.241".to_string(),
             user: None,
-            port: 22,
+            port: None,
             proxy_jump: None,
             ssh_opts: Vec::new(),
             tags: Vec::new(),
@@ -787,12 +833,19 @@ mod tests {
             BuildMode::BuildOnTarget
         );
 
-        target.local = true;
-        target.direct = true;
+        target.build_local = true;
         assert_eq!(
             BuildMode::resolve(&target, &sample_node(true)),
             BuildMode::LocalDirect
         );
+    }
+
+    #[test]
+    fn adds_trusted_users_hint_on_unsigned_copy_error() {
+        let enriched = enrich_nix_stderr(
+            "error: cannot add path '/nix/store/x' because it lacks a signature".into(),
+        );
+        assert!(enriched.contains("nix.settings.trusted-users"));
     }
 
     #[test]

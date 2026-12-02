@@ -26,13 +26,13 @@ pub struct TargetArgs {
     pub hive: Option<String>,
 
     #[arg(long, global = true)]
-    pub local: bool,
-
-    #[arg(long, global = true)]
-    pub direct: bool,
+    pub build_local: bool,
 
     #[arg(long, global = true)]
     pub build_on_target: bool,
+
+    #[arg(long, global = true)]
+    pub show_trace: bool,
 
     #[arg(short = 'i', long, global = true)]
     pub interactive: bool,
@@ -320,15 +320,15 @@ mod tests {
             "--force",
             "--no-rollback",
             "--fail-fast",
-            "--local",
-            "--direct",
+            "--build-local",
             "--build-on-target",
+            "--show-trace",
         ])
         .unwrap();
 
-        assert!(cli.target.local);
-        assert!(cli.target.direct);
+        assert!(cli.target.build_local);
         assert!(cli.target.build_on_target);
+        assert!(cli.target.show_trace);
 
         match cli.command {
             Command::Apply(args) => {

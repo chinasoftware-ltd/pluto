@@ -18,9 +18,12 @@ pub async fn run_exec(
     args: &ExecArgs,
 ) -> Result<(), PlutoError> {
     let started = Instant::now();
-    let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
-    let node_meta = ctx.evaluator.load_node_meta(flake_ref).await?;
     let selector = HostSelector::parse(&ctx.target.on, &ctx.target.wave)?;
+    let hive_meta = ctx.evaluator.load_hive_meta(flake_ref).await?;
+    let (_, node_meta) = ctx
+        .evaluator
+        .load_node_meta_for_selector(flake_ref, &selector)
+        .await?;
     let selected = selector.filter(&node_meta);
 
     ctx.events.emit(PlutoEvent::RunStarted {
