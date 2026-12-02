@@ -95,18 +95,18 @@ fn resolve_eval_build_mode<'a>(
     hive_meta: &'a HiveMeta,
     meta: &NodeMeta,
 ) -> (&'static str, Option<&'a str>) {
-    if target.build_local {
-        return ("local-direct", None);
+    match BuildMode::resolve(target, hive_meta, meta) {
+        BuildMode::LocalDirect => ("local-direct", None),
+        BuildMode::BuildOnTarget => ("on-target", None),
+        BuildMode::RemoteBuilderAttic => {
+            let builder = hive_meta
+                .builder
+                .as_ref()
+                .and_then(|b| b.for_system(&meta.system))
+                .map(BuilderSpec::uri);
+            ("remote-builder", builder)
+        }
     }
-    if target.build_on_target || meta.build_on_target {
-        return ("on-target", None);
-    }
-    let builder = hive_meta
-        .builder
-        .as_ref()
-        .and_then(|b| b.for_system(&meta.system))
-        .map(BuilderSpec::uri);
-    ("remote-builder", builder)
 }
 
 fn print_eval_plan(output: &EvalPlanOutput<'_>) {
@@ -280,7 +280,7 @@ pub async fn run_diff(
     )?);
     let concurrency = hive_meta.rollout.concurrency.max(1);
     let (changed, probe_failures) =
-        probe_changed_hosts(ctx, &ssh, &selected, &eval_report.jobs, concurrency).await;
+        probe_changed_hosts(ctx, &hive_meta, &ssh, &selected, &eval_report.jobs).await;
 
     if changed.is_empty() {
         return finish_diff(0, probe_failures, args.check, &ctx.events, started);
@@ -414,17 +414,18 @@ fn parse_probe_header_line(probe: &mut PlanHostProbe, line: &str) {
 
 async fn probe_changed_hosts(
     ctx: &OpsContext<'_>,
+    hive_meta: &HiveMeta,
     ssh: &Arc<SshClient>,
     selected: &[(&str, &NodeMeta)],
     jobs: &BTreeMap<String, EvaluatedHost>,
-    concurrency: usize,
 ) -> (Vec<ChangedHost>, usize) {
+    let concurrency = hive_meta.rollout.concurrency.max(1);
     let mut node_lookup = BTreeMap::new();
     for &(name, meta) in selected {
         node_lookup.insert(name, meta);
     }
 
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let sem = Arc::new(Semaphore::new(concurrency));
     let mut tasks = JoinSet::new();
     for (name, job) in jobs {
         let meta = node_lookup[name.as_str()];
@@ -433,7 +434,7 @@ async fn probe_changed_hosts(
             drv_path: job.drv_path.clone(),
             out_path: job.out_path.clone(),
             system: job.system.clone(),
-            mode: BuildMode::resolve(ctx.target, meta),
+            mode: BuildMode::resolve(ctx.target, hive_meta, meta),
             target: SshTarget::from_node(name, meta),
         };
         let ssh = Arc::clone(ssh);
@@ -1185,10 +1186,10 @@ async fn collect_level2_closures(
     }
 
     if !remote.is_empty() {
-        collect_remote_builder_closures(ctx.run_id, hive_meta, ssh, &remote, &mut out).await;
+        collect_remote_builder_closures(ctx, hive_meta, ssh, &remote, &mut out).await;
     }
     if !local.is_empty() {
-        collect_local_closures(&local, &mut out).await;
+        collect_local_closures(&local, concurrency, ctx.target.verbose > 0, &mut out).await;
     }
     if !need_target.is_empty() {
         collect_target_closures(ssh, &need_target, concurrency, &mut out).await;
@@ -1198,7 +1199,7 @@ async fn collect_level2_closures(
 }
 
 async fn collect_remote_builder_closures(
-    run_id: &str,
+    ctx: &OpsContext<'_>,
     hive_meta: &HiveMeta,
     ssh: &SshClient,
     items: &[BuildPlanItem],
@@ -1253,7 +1254,7 @@ async fn collect_remote_builder_closures(
             continue;
         }
 
-        let realise_cmd = build::build_realise_cmd(&drvs, run_id, false);
+        let realise_cmd = build::build_realise_cmd(&drvs, ctx.run_id, false);
         let realise_res = ssh
             .run(
                 &builder_target,
@@ -1268,7 +1269,7 @@ async fn collect_remote_builder_closures(
             .await;
 
         let built_outs = verify_remote_out_paths(ssh, &builder_target, &batch).await;
-        let gc_cleanup = format!("rm -f /tmp/pluto-gcroot-{}-*", shell_quote(run_id));
+        let gc_cleanup = format!("rm -f /tmp/pluto-gcroot-{}-*", shell_quote(ctx.run_id));
         let _ = ssh
             .run(
                 &builder_target,
@@ -1288,12 +1289,14 @@ async fn collect_remote_builder_closures(
             Err(err) => Some(err.to_string()),
         };
 
+        let verbose = ctx.target.verbose > 0;
         let mut unique_outs = BTreeSet::new();
         for item in &batch {
             if !built_outs.contains(&item.out_path) {
                 let reason = realise_err
-                    .clone()
+                    .as_deref()
                     .filter(|s| !s.is_empty())
+                    .map(|s| build::summarize_nix_build_error(s, verbose))
                     .unwrap_or_else(|| "build failed on builder".to_string());
                 out.errors.insert(item.host.clone(), reason);
             } else {
@@ -1373,30 +1376,57 @@ async fn collect_remote_builder_closures(
     }
 }
 
-async fn collect_local_closures(items: &[BuildPlanItem], out: &mut Level2Closures) {
-    let drvs = dedup_strings(items.iter().map(|i| i.drv_path.as_str()));
-    let mut build_args = vec![
-        "build".to_string(),
-        "--no-link".to_string(),
-        "--keep-going".to_string(),
-    ];
-    for drv in &drvs {
-        build_args.push(format!("{drv}^*"));
+async fn collect_local_closures(
+    items: &[BuildPlanItem],
+    concurrency: usize,
+    verbose: bool,
+    out: &mut Level2Closures,
+) {
+    let mut by_drv: BTreeMap<String, Vec<BuildPlanItem>> = BTreeMap::new();
+    for item in items {
+        by_drv
+            .entry(item.drv_path.clone())
+            .or_default()
+            .push(item.clone());
     }
-    let build_err = run_local_nix("nix", &build_args, None, "diff local build")
-        .await
-        .err()
-        .map(|e| e.to_string());
+
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+    for (drv_path, group) in by_drv {
+        let sem = Arc::clone(&sem);
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore not closed");
+            let args = vec![
+                "build".to_string(),
+                "--no-link".to_string(),
+                format!("{drv_path}^*"),
+            ];
+            let err = run_local_nix("nix", &args, None, "diff build")
+                .await
+                .err()
+                .map(|e| match e {
+                    BuildError::CommandFailed { stderr, .. } if !stderr.trim().is_empty() => {
+                        build::summarize_nix_build_error(&stderr, verbose)
+                    }
+                    other => other.to_string(),
+                });
+            (group, err)
+        });
+    }
 
     let mut unique_outs = BTreeSet::new();
-    for item in items {
-        if std::path::Path::new(&item.out_path).exists() {
-            unique_outs.insert(item.out_path.clone());
-        } else {
-            let reason = build_err
-                .clone()
-                .unwrap_or_else(|| "local build failed".to_string());
-            out.errors.insert(item.host.clone(), reason);
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((group, err)) = joined {
+            for item in group {
+                if std::path::Path::new(&item.out_path).exists() {
+                    unique_outs.insert(item.out_path);
+                } else {
+                    let reason = err
+                        .clone()
+                        .unwrap_or_else(|| "build failed".to_string());
+                    out.errors.insert(item.host, reason);
+                }
+            }
         }
     }
 

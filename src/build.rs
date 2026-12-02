@@ -14,7 +14,7 @@ use crate::cli::TargetArgs;
 use crate::config::{BuilderSpec, HiveMeta, NodeMeta};
 use crate::error::BuildError;
 use crate::error::build::SpawnSnafu;
-use crate::events::{EventSender, HostPhase, PlutoEvent};
+use crate::events::{EventSender, HostPhase, LogStream, PlutoEvent};
 use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget, shell_quote};
 
 /// Closure build and distribution strategy for a host.
@@ -26,12 +26,18 @@ pub enum BuildMode {
 }
 
 impl BuildMode {
-    /// Resolves the effective build mode from CLI overrides and host metadata.
-    pub fn resolve(target: &TargetArgs, node: &NodeMeta) -> Self {
+    /// Resolves the effective build mode from CLI overrides, host metadata, and hive defaults.
+    pub fn resolve(target: &TargetArgs, hive_meta: &HiveMeta, node: &NodeMeta) -> Self {
         if target.build_local {
             Self::LocalDirect
-        } else if target.build_on_target || node.build_on_target {
+        } else if target.build_on_target {
             Self::BuildOnTarget
+        } else if node.build_local == Some(true) {
+            Self::LocalDirect
+        } else if node.build_on_target {
+            Self::BuildOnTarget
+        } else if node.build_local != Some(false) && hive_meta.build_local == Some(true) {
+            Self::LocalDirect
         } else {
             Self::RemoteBuilderAttic
         }
@@ -64,6 +70,7 @@ pub struct BuildContext<'a> {
     pub run_id: &'a str,
     pub concurrency: usize,
     pub fail_fast: bool,
+    pub verbose: bool,
 }
 
 /// Builds all planned host derivations before any activation begins.
@@ -306,12 +313,11 @@ async fn run_single_builder_batch(
         }
     };
 
-    let builder_uri = builder_spec.uri();
     for item in batch {
         ctx.events.emit(PlutoEvent::HostPhase {
             host: item.host.clone(),
             phase: HostPhase::Building,
-            detail: Some(format!("builder {builder_uri}")),
+            detail: None,
         });
     }
 
@@ -378,7 +384,7 @@ async fn run_single_builder_batch(
         .await;
 
     let mut to_push = Vec::new();
-    let realise_err = match &realise_out {
+    let raw_realise_err = match &realise_out {
         Ok(out) if out.exit_code == 0 => None,
         Ok(out) => Some(out.stderr.trim().to_string()),
         Err(err) => Some(err.to_string()),
@@ -388,9 +394,13 @@ async fn run_single_builder_batch(
         if built_outs.contains(&item.out_path) {
             to_push.push(item.clone());
         } else {
-            let reason = realise_err
-                .clone()
+            if let Some(raw) = raw_realise_err.as_deref() {
+                emit_stderr_lines(ctx.events, &item.host, raw);
+            }
+            let reason = raw_realise_err
+                .as_deref()
                 .filter(|s| !s.is_empty())
+                .map(|s| summarize_nix_build_error(s, ctx.verbose))
                 .unwrap_or_else(|| "build failed on builder".to_string());
             record_build_failure(ctx.events, outcome, &item.host, reason);
         }
@@ -413,7 +423,7 @@ async fn run_single_builder_batch(
                 ctx.events.emit(PlutoEvent::HostPhase {
                     host: item.host.clone(),
                     phase: HostPhase::Built,
-                    detail: Some("cached in attic".to_string()),
+                    detail: None,
                 });
                 outcome.succeeded.push(item.host);
             }
@@ -448,6 +458,7 @@ async fn run_on_target_builds(
         let events = ctx.events.clone();
         let run_id = ctx.run_id.to_string();
         let fail_fast = ctx.fail_fast;
+        let verbose = ctx.verbose;
 
         tasks.spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore not closed");
@@ -457,8 +468,7 @@ async fn run_on_target_builds(
                     Err("aborted after prior build failure".to_string()),
                 );
             }
-            let cdir = ssh.control_dir().to_path_buf();
-            let res = build_single_on_target(&ssh, &cdir, &item, &run_id, &events).await;
+            let res = build_single_on_target(&ssh, &item, &run_id, &events, verbose).await;
             if res.is_err() && fail_fast {
                 abort.store(true, Ordering::Relaxed);
             }
@@ -477,10 +487,10 @@ async fn run_on_target_builds(
 
 async fn build_single_on_target(
     ssh: &SshClient,
-    control_dir: &Path,
     item: &BuildPlanItem,
     run_id: &str,
     events: &EventSender,
+    verbose: bool,
 ) -> Result<(), String> {
     events.emit(PlutoEvent::HostPhase {
         host: item.host.clone(),
@@ -502,7 +512,7 @@ async fn build_single_on_target(
         .await
         .map_err(|e| e.to_string())?;
 
-    let ssh_opts = item.target.nix_ssh_opts(Some(control_dir));
+    let ssh_opts = item.target.nix_ssh_opts(Some(ssh.control_dir()));
     let copy_args = vec![
         "copy".to_string(),
         "--derivation".to_string(),
@@ -551,18 +561,18 @@ async fn build_single_on_target(
         .await;
 
     if out.exit_code != 0 {
-        let msg = if out.stderr.trim().is_empty() {
-            format!("nix-store --realise exited with {}", out.exit_code)
-        } else {
-            out.stderr.trim().to_string()
-        };
-        return Err(msg);
+        let raw = out.stderr.trim();
+        if raw.is_empty() {
+            return Err(format!("nix-store --realise exited with {}", out.exit_code));
+        }
+        emit_stderr_lines(events, &item.host, raw);
+        return Err(summarize_nix_build_error(raw, verbose));
     }
 
     events.emit(PlutoEvent::HostPhase {
         host: item.host.clone(),
         phase: HostPhase::Built,
-        detail: Some("built on target".to_string()),
+        detail: None,
     });
     Ok(())
 }
@@ -572,41 +582,144 @@ async fn run_local_builds(
     items: &[BuildPlanItem],
     outcome: &mut BuildOutcome,
 ) {
+    let mut by_drv: BTreeMap<String, Vec<BuildPlanItem>> = BTreeMap::new();
     for item in items {
         ctx.events.emit(PlutoEvent::HostPhase {
             host: item.host.clone(),
             phase: HostPhase::Building,
-            detail: Some("local build".to_string()),
+            detail: None,
+        });
+        by_drv
+            .entry(item.drv_path.clone())
+            .or_default()
+            .push(item.clone());
+    }
+
+    let sem = Arc::new(Semaphore::new(ctx.concurrency.max(1)));
+    let abort = Arc::new(AtomicBool::new(false));
+    let mut tasks = JoinSet::new();
+
+    for (idx, (drv_path, group)) in by_drv.into_iter().enumerate() {
+        let sem = Arc::clone(&sem);
+        let abort = Arc::clone(&abort);
+        let events = ctx.events.clone();
+        let run_id = ctx.run_id.to_string();
+        let fail_fast = ctx.fail_fast;
+        let verbose = ctx.verbose;
+
+        tasks.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore not closed");
+            if fail_fast && abort.load(Ordering::Relaxed) {
+                return (
+                    group,
+                    Err("aborted after prior build failure".to_string()),
+                );
+            }
+            let gc_root = format!("/tmp/pluto-gcroot-{run_id}-local-{idx}");
+            let res = realise_single_local(&drv_path, &group, &gc_root, &events, verbose).await;
+            if res.is_err() && fail_fast {
+                abort.store(true, Ordering::Relaxed);
+            }
+            (group, res)
         });
     }
 
-    let drvs = dedup_strings(items.iter().map(|i| i.drv_path.as_str()));
-    let mut args = vec!["--realise".to_string()];
-    if !ctx.fail_fast {
-        args.push("--keep-going".to_string());
-    }
-    args.extend(drvs);
-
-    let err = run_local_nix("nix-store", &args, None, "local build")
-        .await
-        .err()
-        .map(|e| e.to_string());
-
-    for item in items {
-        if Path::new(&item.out_path).exists() {
-            ctx.events.emit(PlutoEvent::HostPhase {
-                host: item.host.clone(),
-                phase: HostPhase::Built,
-                detail: Some("built locally".to_string()),
-            });
-            outcome.succeeded.push(item.host.clone());
-        } else {
-            let reason = err
-                .clone()
-                .unwrap_or_else(|| "local build did not produce output".to_string());
-            record_build_failure(ctx.events, outcome, &item.host, reason);
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((group, Ok(()))) => {
+                for item in group {
+                    ctx.events.emit(PlutoEvent::HostPhase {
+                        host: item.host.clone(),
+                        phase: HostPhase::Built,
+                        detail: None,
+                    });
+                    outcome.succeeded.push(item.host);
+                }
+            }
+            Ok((group, Err(reason))) => {
+                for item in group {
+                    record_build_failure(ctx.events, outcome, &item.host, reason.clone());
+                }
+            }
+            Err(err) => record_build_failure(ctx.events, outcome, "unknown", err.to_string()),
         }
     }
+}
+
+async fn realise_single_local(
+    drv_path: &str,
+    group: &[BuildPlanItem],
+    gc_root: &str,
+    events: &EventSender,
+    verbose: bool,
+) -> Result<(), String> {
+    let args = vec![
+        "--realise".to_string(),
+        "--add-root".to_string(),
+        gc_root.to_string(),
+        "--indirect".to_string(),
+        drv_path.to_string(),
+    ];
+    let output = exec_local("nix-store", &args, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(gc_root);
+
+    let all_exist = group.iter().all(|item| Path::new(&item.out_path).exists());
+    if output.status.success() && all_exist {
+        return Ok(());
+    }
+
+    let raw = enrich_nix_stderr(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    if !raw.is_empty() {
+        for item in group {
+            emit_stderr_lines(events, &item.host, &raw);
+        }
+        return Err(summarize_nix_build_error(&raw, verbose));
+    }
+    Err(format!(
+        "nix-store --realise exited with {}",
+        output.status.code().unwrap_or(1)
+    ))
+}
+
+fn emit_stderr_lines(events: &EventSender, host: &str, raw: &str) {
+    for line in raw.lines() {
+        events.emit_log(host, LogStream::Stderr, line);
+    }
+}
+
+/// Extracts concise Nix error and hint lines unless `verbose` requests full stderr.
+pub(crate) fn summarize_nix_build_error(raw: &str, verbose: bool) -> String {
+    let trimmed = raw.trim();
+    if verbose || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut kept = Vec::new();
+    let mut in_error_block = false;
+    for line in trimmed.lines() {
+        let starts_error = line.starts_with("error:");
+        let starts_hint = line.starts_with("hint:");
+        if starts_error || starts_hint {
+            in_error_block = starts_error;
+            kept.push(line);
+        } else if in_error_block {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                kept.push(line);
+            } else {
+                in_error_block = false;
+            }
+        }
+    }
+
+    if !kept.is_empty() {
+        return kept.join("\n");
+    }
+
+    let non_empty: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = non_empty.len().saturating_sub(10);
+    non_empty[start..].join("\n")
 }
 
 /// Builds the remote `nix-store --realise` command with temporary indirect GC roots.
@@ -790,9 +903,23 @@ fn record_build_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MagicRollbackConfig;
+    use crate::config::{MagicRollbackConfig, RolloutConfig};
 
-    fn sample_node(build_on_target: bool) -> NodeMeta {
+    fn sample_hive(build_local: Option<bool>) -> HiveMeta {
+        HiveMeta {
+            name: "test".to_string(),
+            builder: None,
+            attic: None,
+            build_local,
+            rollout: RolloutConfig {
+                concurrency: 4,
+                canary_max_failures: 0,
+                wave_max_failures: 1,
+            },
+        }
+    }
+
+    fn sample_node(build_local: Option<bool>, build_on_target: bool) -> NodeMeta {
         NodeMeta {
             enable: true,
             host: "10.100.0.241".to_string(),
@@ -802,6 +929,7 @@ mod tests {
             ssh_opts: Vec::new(),
             tags: Vec::new(),
             wave: 0,
+            build_local,
             build_on_target,
             system: "x86_64-linux".to_string(),
             attic: None,
@@ -816,26 +944,46 @@ mod tests {
     }
 
     #[test]
-    fn resolves_build_mode_with_cli_overrides() {
+    fn resolves_build_mode_with_cli_host_and_hive_precedence() {
+        let default_hive = sample_hive(None);
+        let local_hive = sample_hive(Some(true));
         let mut target = TargetArgs::default();
+
         assert_eq!(
-            BuildMode::resolve(&target, &sample_node(false)),
+            BuildMode::resolve(&target, &default_hive, &sample_node(None, false)),
             BuildMode::RemoteBuilderAttic
         );
         assert_eq!(
-            BuildMode::resolve(&target, &sample_node(true)),
+            BuildMode::resolve(&target, &default_hive, &sample_node(None, true)),
+            BuildMode::BuildOnTarget
+        );
+        assert_eq!(
+            BuildMode::resolve(&target, &default_hive, &sample_node(Some(true), false)),
+            BuildMode::LocalDirect
+        );
+
+        assert_eq!(
+            BuildMode::resolve(&target, &local_hive, &sample_node(None, false)),
+            BuildMode::LocalDirect
+        );
+        assert_eq!(
+            BuildMode::resolve(&target, &local_hive, &sample_node(Some(false), false)),
+            BuildMode::RemoteBuilderAttic
+        );
+        assert_eq!(
+            BuildMode::resolve(&target, &local_hive, &sample_node(None, true)),
             BuildMode::BuildOnTarget
         );
 
         target.build_on_target = true;
         assert_eq!(
-            BuildMode::resolve(&target, &sample_node(false)),
+            BuildMode::resolve(&target, &local_hive, &sample_node(Some(true), false)),
             BuildMode::BuildOnTarget
         );
 
         target.build_local = true;
         assert_eq!(
-            BuildMode::resolve(&target, &sample_node(true)),
+            BuildMode::resolve(&target, &default_hive, &sample_node(Some(false), true)),
             BuildMode::LocalDirect
         );
     }
@@ -846,6 +994,47 @@ mod tests {
             "error: cannot add path '/nix/store/x' because it lacks a signature".into(),
         );
         assert!(enriched.contains("nix.settings.trusted-users"));
+    }
+
+    #[test]
+    fn summarizes_noisy_nix_build_stderr_unless_verbose() {
+        let noisy = "\
+warning: you did not specify '--add-root'; the result might be removed by the garbage collector
+these 2 derivations will be built:
+  /nix/store/a.drv
+  /nix/store/b.drv
+Failed to find a machine for remote build!
+derivation: a.drv
+required (system, features): (riscv64-linux, [])
+2 available machines:
+(systems, maxjobs, supportedFeatures, mandatoryFeatures)
+([aarch64-linux], 1, [], [])
+error: a 'riscv64-linux' with features {} is required to build '/nix/store/a.drv', but I am a 'aarch64-darwin'
+";
+        let compact = summarize_nix_build_error(noisy, false);
+        assert!(!compact.contains("Failed to find a machine"));
+        assert!(!compact.contains("--add-root"));
+        assert_eq!(
+            compact,
+            "error: a 'riscv64-linux' with features {} is required to build '/nix/store/a.drv', but I am a 'aarch64-darwin'"
+        );
+
+        let full = summarize_nix_build_error(noisy, true);
+        assert!(full.contains("Failed to find a machine"));
+
+        let build_fail = "\
+copying path '/nix/store/x' from 'https://cache.nixos.org'...
+building '/nix/store/foo.drv'...
+error: builder for '/nix/store/foo.drv' failed with exit code 1;
+       last 2 log lines:
+       > gcc: error: missing.c
+       For full logs, run 'nix log /nix/store/foo.drv'.
+error: 1 dependencies of derivation '/nix/store/sys.drv' failed to build
+";
+        let compact_fail = summarize_nix_build_error(build_fail, false);
+        assert!(!compact_fail.contains("copying path"));
+        assert!(compact_fail.contains("gcc: error: missing.c"));
+        assert!(compact_fail.contains("1 dependencies of derivation"));
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub async fn run_build(
             drv_path: job.drv_path.clone(),
             out_path: job.out_path.clone(),
             system: job.system.clone(),
-            mode: BuildMode::resolve(ctx.target, meta),
+            mode: BuildMode::resolve(ctx.target, &hive_meta, meta),
             target: SshTarget::from_node(name, meta),
         });
     }
@@ -118,6 +118,7 @@ pub async fn run_build(
         run_id: ctx.run_id,
         concurrency,
         fail_fast: args.fail_fast,
+        verbose: ctx.target.verbose > 0,
     };
 
     let outcome = build::build_all(&build_ctx, &items).await;

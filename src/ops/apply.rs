@@ -115,11 +115,11 @@ pub async fn run_apply(
 
     let (plan_items, check_failures) = filter_unchanged_hosts(
         ctx,
+        &hive_meta,
         &ssh,
         &selected,
         &eval_report.jobs,
-        args.force,
-        concurrency,
+        args,
     )
     .await;
 
@@ -148,6 +148,7 @@ pub async fn run_apply(
         run_id: ctx.run_id,
         concurrency,
         fail_fast: args.fail_fast,
+        verbose: ctx.target.verbose > 0,
     };
     let build_outcome = build::build_all(&build_ctx, &plan_items).await;
 
@@ -188,19 +189,23 @@ pub async fn run_apply(
 
 async fn filter_unchanged_hosts(
     ctx: &OpsContext<'_>,
+    hive_meta: &HiveMeta,
     ssh: &Arc<SshClient>,
     selected: &[(&str, &NodeMeta)],
     jobs: &BTreeMap<String, EvaluatedHost>,
-    force: bool,
-    concurrency: usize,
+    args: &ApplyArgs,
 ) -> (Vec<BuildPlanItem>, usize) {
+    let concurrency = args
+        .concurrency
+        .unwrap_or(hive_meta.rollout.concurrency)
+        .max(1);
     let mut plan_items = Vec::new();
     let mut node_lookup = BTreeMap::new();
     for &(name, meta) in selected {
         node_lookup.insert(name, meta);
     }
 
-    if force {
+    if args.force {
         for (name, job) in jobs {
             let meta = node_lookup[name.as_str()];
             plan_items.push(BuildPlanItem {
@@ -208,7 +213,7 @@ async fn filter_unchanged_hosts(
                 drv_path: job.drv_path.clone(),
                 out_path: job.out_path.clone(),
                 system: job.system.clone(),
-                mode: BuildMode::resolve(ctx.target, meta),
+                mode: BuildMode::resolve(ctx.target, hive_meta, meta),
                 target: SshTarget::from_node(name, meta),
             });
         }
@@ -272,7 +277,7 @@ async fn filter_unchanged_hosts(
             drv_path: job.drv_path.clone(),
             out_path: job.out_path.clone(),
             system: job.system.clone(),
-            mode: BuildMode::resolve(ctx.target, meta),
+            mode: BuildMode::resolve(ctx.target, hive_meta, meta),
             target: SshTarget::from_node(&name, meta),
         });
     }

@@ -475,20 +475,14 @@ pub fn format_build_summary(state: &AppState, no_color: bool) -> String {
 }
 
 fn format_build_line(host: &HostView, name_w: usize, no_color: bool) -> String {
-    let mode = if host.build_on_target {
-        "on-target"
-    } else {
-        "remote"
-    };
     let padded = format!("{:<name_w$}", host.name);
     let host_label = colorize(&padded, "1", no_color);
     match host.phase {
         HostPhase::Done | HostPhase::Built => format!(
-            "  {} {}  {} {}",
+            "  {} {}  {}",
             colorize("✓", "32;1", no_color),
             host_label,
             colorize("built", "32", no_color),
-            colorize(&format!("({mode})"), "90", no_color),
         ),
         HostPhase::Failed => format!(
             "  {} {}  {}",

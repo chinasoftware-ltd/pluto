@@ -262,6 +262,8 @@ pub struct HiveMeta {
     pub name: String,
     pub builder: Option<BuilderConfig>,
     pub attic: Option<AtticConfig>,
+    #[serde(default)]
+    pub build_local: Option<bool>,
     pub rollout: RolloutConfig,
 }
 
@@ -372,6 +374,8 @@ pub struct NodeMeta {
     #[serde(default)]
     pub tags: Vec<String>,
     pub wave: i32,
+    #[serde(default)]
+    pub build_local: Option<bool>,
     #[serde(default)]
     pub build_on_target: bool,
     pub system: String,

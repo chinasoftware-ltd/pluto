@@ -145,6 +145,7 @@ mod tests {
             ssh_opts: Vec::new(),
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             wave,
+            build_local: None,
             build_on_target: false,
             system: "x86_64-linux".to_string(),
             attic: None,
