@@ -193,17 +193,74 @@ struct HostConnState {
     is_root: Option<bool>,
 }
 
+struct ControlDirGuard(PathBuf);
+
+impl Drop for ControlDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// OpenSSH client managing ControlMaster sockets, auth touch serialization, and implicit sudo.
+#[derive(Clone)]
 pub struct SshClient {
-    control_dir: PathBuf,
+    ssh_cmd: Vec<String>,
+    control_dir: Arc<ControlDirGuard>,
     auth_semaphore: Option<Arc<Semaphore>>,
     events: Option<EventSender>,
     hosts: Arc<Mutex<HashMap<String, Arc<Mutex<HostConnState>>>>>,
+    isolate_process_group: bool,
+}
+
+struct AuthTouchGuard {
+    events: Option<EventSender>,
+    host: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for AuthTouchGuard {
+    fn drop(&mut self) {
+        if let Some(events) = &self.events {
+            events.emit(PlutoEvent::AuthTouchCleared {
+                host: self.host.clone(),
+            });
+        }
+    }
 }
 
 impl SshClient {
     /// Creates an `SshClient` with an isolated short control socket directory.
     pub fn new(
+        max_concurrent_auth: Option<usize>,
+        events: Option<EventSender>,
+    ) -> Result<Self, SshError> {
+        Self::with_command(vec!["ssh".to_string()], max_concurrent_auth, events)
+    }
+
+    /// Returns a handle sharing sockets and state that isolates child SSH process groups from SIGINT.
+    pub fn with_isolated_process_group(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.isolate_process_group = true;
+        cloned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sh_script(
+        script_path: PathBuf,
+        events: Option<EventSender>,
+    ) -> Result<Self, SshError> {
+        Self::with_command(
+            vec![
+                "/bin/sh".to_string(),
+                script_path.to_string_lossy().to_string(),
+            ],
+            None,
+            events,
+        )
+    }
+
+    fn with_command(
+        ssh_cmd: Vec<String>,
         max_concurrent_auth: Option<usize>,
         events: Option<EventSender>,
     ) -> Result<Self, SshError> {
@@ -214,16 +271,18 @@ impl SshClient {
         })?;
         let auth_semaphore = max_concurrent_auth.map(|n| Arc::new(Semaphore::new(n.max(1))));
         Ok(Self {
-            control_dir,
+            ssh_cmd,
+            control_dir: Arc::new(ControlDirGuard(control_dir)),
             auth_semaphore,
             events,
             hosts: Arc::new(Mutex::new(HashMap::new())),
+            isolate_process_group: false,
         })
     }
 
     /// Returns the path of the ControlMaster socket directory.
     pub fn control_dir(&self) -> &Path {
-        &self.control_dir
+        &self.control_dir.0
     }
 
     /// Runs a remote command according to `opts`.
@@ -347,16 +406,23 @@ impl SshClient {
         needs_auth_slot: bool,
         log_hosts: Option<Vec<String>>,
     ) -> Result<SshOutput, SshError> {
-        let _permit = if needs_auth_slot {
+        let _touch_guard = if needs_auth_slot {
             if let Some(sem) = &self.auth_semaphore {
-                let permit = sem.acquire().await.expect("semaphore not closed");
+                let permit = Arc::clone(sem)
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore not closed");
                 if let Some(events) = &self.events {
                     events.emit(PlutoEvent::AuthTouchRequired {
                         host: target.name.clone(),
                         started_at: Utc::now(),
                     });
                 }
-                Some(permit)
+                Some(AuthTouchGuard {
+                    events: self.events.clone(),
+                    host: target.name.clone(),
+                    _permit: permit,
+                })
             } else {
                 None
             }
@@ -364,19 +430,8 @@ impl SshClient {
             None
         };
 
-        let result = self
-            .spawn_and_collect(target, remote_cmd, opts, log_hosts)
-            .await;
-
-        if _permit.is_some()
-            && let Some(events) = &self.events
-        {
-            events.emit(PlutoEvent::AuthTouchCleared {
-                host: target.name.clone(),
-            });
-        }
-
-        result
+        self.spawn_and_collect(target, remote_cmd, opts, log_hosts)
+            .await
     }
 
     async fn spawn_and_collect(
@@ -387,18 +442,23 @@ impl SshClient {
         log_hosts: Option<Vec<String>>,
     ) -> Result<SshOutput, SshError> {
         let control_arg = match opts.mode {
-            SshMode::Multiplexed => Some(self.control_dir.as_path()),
+            SshMode::Multiplexed => Some(self.control_dir()),
             SshMode::Fresh => None,
         };
         let args = build_ssh_args(target, opts.mode, control_arg, remote_cmd);
 
         let started = Instant::now();
-        let mut cmd = Command::new("ssh");
-        cmd.args(&args)
+        let mut cmd = Command::new(&self.ssh_cmd[0]);
+        cmd.args(&self.ssh_cmd[1..])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        if self.isolate_process_group {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().context(SpawnSnafu {
             host: target.name.clone(),
@@ -475,12 +535,6 @@ impl SshClient {
     }
 }
 
-impl Drop for SshClient {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.control_dir);
-    }
-}
-
 async fn read_stream<R: AsyncRead + Unpin>(
     reader: R,
     hosts: Vec<String>,
@@ -490,7 +544,9 @@ async fn read_stream<R: AsyncRead + Unpin>(
     let mut lines = BufReader::new(reader).lines();
     let mut collected = String::new();
     while let Some(line) = lines.next_line().await? {
-        if let Some(ev) = &events {
+        if let Some(ev) = &events
+            && !is_internal_protocol_line(&line)
+        {
             for host in &hosts {
                 ev.emit_log(host, stream, &line);
             }
@@ -501,6 +557,16 @@ async fn read_stream<R: AsyncRead + Unpin>(
         collected.push_str(&line);
     }
     Ok(collected)
+}
+
+fn is_internal_protocol_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("PLUTO_WATCHDOG_")
+        || trimmed.starts_with("PLUTO_CONTROLLER_ROLLBACK_")
+        || trimmed.starts_with("PLUTO_ALREADY_")
+        || trimmed.starts_with("PLUTO_COMMIT_FAILED:")
+        || trimmed.starts_with("PLUTO_LOCK_TAKEN")
+        || trimmed.starts_with("PLUTO_PROBE=")
 }
 
 /// Builds the argument vector passed to `ssh`.

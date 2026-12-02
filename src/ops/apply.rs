@@ -130,6 +130,14 @@ pub async fn run_apply(
         return Ok(());
     }
 
+    if let Err(err) = validate_rollback_windows(&plan_items, &node_meta, args) {
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code: err.exit_code(),
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(err);
+    }
+
     let build_ctx = BuildContext {
         hive_meta: &hive_meta,
         ssh: Arc::clone(&ssh),
@@ -343,6 +351,111 @@ struct ActivationBatch<'a> {
     interactive_pause_tty: bool,
 }
 
+struct HostApplyRunner {
+    hive_meta: Arc<HiveMeta>,
+    node_map: Arc<BTreeMap<String, NodeMeta>>,
+    ssh: Arc<SshClient>,
+    events: EventSender,
+    lock_info: LockInfo,
+    run_id: String,
+    action: crate::cli::ApplyAction,
+    no_rollback: bool,
+}
+
+impl HostApplyRunner {
+    async fn run_host(&self, item: BuildPlanItem, gate: wave::WaveGate) -> HostWaveOutcome {
+        let meta = self.node_map[&item.host].clone();
+        let host = item.host.clone();
+        let hive_meta = Arc::clone(&self.hive_meta);
+        let ssh = Arc::clone(&self.ssh);
+        let events = self.events.clone();
+        let transfer_item = item.clone();
+
+        let transfer = async move {
+            build::transfer_closure(transfer_item.mode, &hive_meta, &ssh, &transfer_item, &events)
+                .await
+                .map_err(|e| e.to_string())
+        };
+
+        let ssh = Arc::clone(&self.ssh);
+        let events = self.events.clone();
+        let lock_info = self.lock_info.clone();
+        let run_id = self.run_id.clone();
+        let action = self.action;
+        let no_rollback = self.no_rollback;
+
+        run_gated_host(&host, &self.events, gate, transfer, move || async move {
+            let req = ActivateRequest {
+                host_name: item.host,
+                target: item.target,
+                new_system: item.out_path,
+                action,
+                rollback_cfg: meta.magic_rollback,
+                no_rollback,
+                watch_units: meta.watch_units,
+                checks: meta.checks,
+                lock_info,
+                run_id,
+            };
+            match activate::activate_host(&ssh, &req, &events).await {
+                Ok(res) if res.status == ActivateStatus::Committed => HostWaveOutcome::Ok,
+                Ok(_) => HostWaveOutcome::RolledBack,
+                Err(err @ ActivateError::LockHeld { .. }) => HostWaveOutcome::LockHeld(err),
+                Err(_) => HostWaveOutcome::Failed,
+            }
+        })
+        .await
+    }
+}
+
+async fn run_gated_host<T, A, AFut>(
+    host: &str,
+    events: &EventSender,
+    mut gate: wave::WaveGate,
+    transfer: T,
+    activate: A,
+) -> HostWaveOutcome
+where
+    T: std::future::Future<Output = Result<(), String>>,
+    A: FnOnce() -> AFut,
+    AFut: std::future::Future<Output = HostWaveOutcome>,
+{
+    let transfer_res = tokio::select! {
+        biased;
+        () = gate.wait_until_halted() => None,
+        res = transfer => Some(res),
+    };
+    let Some(transfer_res) = transfer_res else {
+        return emit_aborted_host(events, host);
+    };
+    if let Err(err) = transfer_res {
+        if gate.is_halted() {
+            return emit_aborted_host(events, host);
+        }
+        events.emit(PlutoEvent::HostPhase {
+            host: host.to_string(),
+            phase: HostPhase::Failed,
+            detail: Some(err),
+        });
+        return HostWaveOutcome::Failed;
+    }
+
+    if !gate.wait_for_activation_clearance().await {
+        return emit_aborted_host(events, host);
+    }
+
+    activate().await
+}
+
+fn emit_aborted_host(events: &EventSender, host: &str) -> HostWaveOutcome {
+    events.emit(PlutoEvent::HostPhase {
+        host: host.to_string(),
+        phase: HostPhase::Built,
+        detail: Some("aborted before activation".to_string()),
+    });
+    HostWaveOutcome::Aborted
+}
+
 async fn execute_activations(
     batch: &ActivationBatch<'_>,
     control_rx: Option<tokio::sync::mpsc::Receiver<ControlMsg>>,
@@ -363,14 +476,16 @@ async fn execute_activations(
         None
     };
 
-    let hive_meta = Arc::new(batch.hive_meta.clone());
-    let node_map = Arc::new(batch.node_meta.clone());
-    let ssh = Arc::clone(batch.ssh);
-    let events = batch.events.clone();
-    let lock_info = batch.lock_info.clone();
-    let run_id = batch.run_id.to_string();
-    let action = batch.args.action;
-    let no_rollback = batch.args.no_rollback;
+    let runner = Arc::new(HostApplyRunner {
+        hive_meta: Arc::new(batch.hive_meta.clone()),
+        node_map: Arc::new(batch.node_meta.clone()),
+        ssh: Arc::clone(batch.ssh),
+        events: batch.events.clone(),
+        lock_info: batch.lock_info.clone(),
+        run_id: batch.run_id.to_string(),
+        action: batch.args.action,
+        no_rollback: batch.args.no_rollback,
+    });
 
     let outcome = wave::run_waves(
         waves,
@@ -381,45 +496,9 @@ async fn execute_activations(
             shutdown,
             interactive_pause_tty: batch.interactive_pause_tty,
         },
-        move |item| {
-            let meta = node_map[&item.host].clone();
-            let hive_meta = Arc::clone(&hive_meta);
-            let ssh = Arc::clone(&ssh);
-            let events = events.clone();
-            let lock_info = lock_info.clone();
-            let run_id = run_id.clone();
-
-            async move {
-                if let Err(err) =
-                    build::transfer_closure(item.mode, &hive_meta, &ssh, &item, &events).await
-                {
-                    events.emit(PlutoEvent::HostPhase {
-                        host: item.host.clone(),
-                        phase: HostPhase::Failed,
-                        detail: Some(err.to_string()),
-                    });
-                    return HostWaveOutcome::Failed;
-                }
-
-                let req = ActivateRequest {
-                    host_name: item.host,
-                    target: item.target,
-                    new_system: item.out_path,
-                    action,
-                    rollback_cfg: meta.magic_rollback,
-                    no_rollback,
-                    watch_units: meta.watch_units,
-                    checks: meta.checks,
-                    lock_info,
-                    run_id,
-                };
-                match activate::activate_host(&ssh, &req, &events).await {
-                    Ok(res) if res.status == ActivateStatus::Committed => HostWaveOutcome::Ok,
-                    Ok(_) => HostWaveOutcome::RolledBack,
-                    Err(err @ ActivateError::LockHeld { .. }) => HostWaveOutcome::LockHeld(err),
-                    Err(_) => HostWaveOutcome::Failed,
-                }
-            }
+        move |item, gate| {
+            let runner = Arc::clone(&runner);
+            async move { runner.run_host(item, gate).await }
         },
     )
     .await;
@@ -444,11 +523,34 @@ fn spawn_sigint_handler(shutdown: Arc<tokio::sync::Notify>) -> tokio::task::Join
     })
 }
 
+fn validate_rollback_windows(
+    plan_items: &[BuildPlanItem],
+    node_meta: &BTreeMap<String, NodeMeta>,
+    args: &ApplyArgs,
+) -> Result<(), PlutoError> {
+    if args.no_rollback || args.action == crate::cli::ApplyAction::Boot {
+        return Ok(());
+    }
+    for item in plan_items {
+        let cfg = &node_meta[&item.host].magic_rollback;
+        if cfg.enable {
+            activate::validate_rollback_window(&item.host, cfg)?;
+        }
+    }
+    Ok(())
+}
+
 fn finish_apply_outcome(
     outcome: WaveRunOutcome,
     events: &EventSender,
     started: Instant,
 ) -> Result<(), PlutoError> {
+    if outcome.aborted_hosts > 0 {
+        tracing::warn!(
+            aborted_hosts = outcome.aborted_hosts,
+            "deployment stopped with hosts aborted before activation"
+        );
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     if outcome.interrupted {
         events.emit(PlutoEvent::RunFinished {
@@ -619,5 +721,103 @@ mod tests {
         assert!(!is_yes_confirmation(""));
         assert!(!is_yes_confirmation("n\n"));
         assert!(!is_yes_confirmation("nope"));
+    }
+
+    #[tokio::test]
+    async fn run_gated_host_cancels_in_flight_transfer_and_emits_aborted_phase() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        use crate::events::EventBus;
+        use crate::wave::WaveGroup;
+
+        let (tx, mut rx) = EventBus::channel();
+        let policy = WavePolicy {
+            concurrency: 2,
+            canary: None,
+            batch_size: None,
+            canary_max_failures: 0,
+            wave_max_failures: 0,
+            pause_between_waves: false,
+            fail_fast: true,
+        };
+
+        let transfer_started = Arc::new(Notify::new());
+        let transfer_started_ref = Arc::clone(&transfer_started);
+        let activate_calls = Arc::new(AtomicUsize::new(0));
+        let activate_calls_ref = Arc::clone(&activate_calls);
+        let events = tx.clone();
+
+        let outcome = wave::run_waves(
+            vec![WaveGroup {
+                wave: 1,
+                items: vec!["h1", "h2"],
+            }],
+            WaveRunnerConfig {
+                policy,
+                events: tx,
+                control_rx: None,
+                shutdown: Arc::new(Notify::new()),
+                interactive_pause_tty: false,
+            },
+            move |host, gate| {
+                let ready = Arc::clone(&transfer_started_ref);
+                let calls = Arc::clone(&activate_calls_ref);
+                let ev = events.clone();
+                async move {
+                    if host == "h1" {
+                        ready.notified().await;
+                        run_gated_host(
+                            host,
+                            &ev,
+                            gate,
+                            async { Ok(()) },
+                            move || async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                HostWaveOutcome::Failed
+                            },
+                        )
+                        .await
+                    } else {
+                        run_gated_host(
+                            host,
+                            &ev,
+                            gate,
+                            async move {
+                                ready.notify_one();
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                Ok(())
+                            },
+                            move || async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                HostWaveOutcome::Ok
+                            },
+                        )
+                        .await
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(activate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.aborted_hosts, 1);
+
+        let mut saw_h2_aborted = false;
+        while let Ok(env) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            let Some(env) = env else { break };
+            if matches!(
+                env.event,
+                PlutoEvent::HostPhase {
+                    ref host,
+                    phase: HostPhase::Built,
+                    detail: Some(ref d),
+                } if host == "h2" && d == "aborted before activation"
+            ) {
+                saw_h2_aborted = true;
+            }
+        }
+        assert!(saw_h2_aborted);
     }
 }

@@ -590,14 +590,20 @@ fn append_summary_errors(out: &mut String, state: &AppState, no_color: bool) {
 
     for host in state.hosts.values() {
         let mut host_msgs: Vec<String> = Vec::new();
-        for chk in host.checks.iter().filter(|c| !c.passed) {
-            host_msgs.push(format!("check '{}' failed: {}", chk.name, chk.message));
-        }
         if matches!(host.phase, HostPhase::Failed | HostPhase::RolledBack)
             && let Some(raw) = host.detail.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && !host_msgs.iter().any(|m| m == raw)
         {
             host_msgs.push(raw.to_string());
+        }
+        for chk in host.checks.iter().filter(|c| !c.passed) {
+            let msg = format!("check '{}' failed: {}", chk.name, chk.message);
+            if !host_msgs.iter().any(|m| {
+                m == &msg
+                    || m.starts_with(&format!("{msg}; "))
+                    || m.starts_with(&format!("{msg} ("))
+            }) {
+                host_msgs.push(msg);
+            }
         }
         for msg in host_msgs {
             entries.push((host.name.clone(), msg));
@@ -847,6 +853,42 @@ mod tests {
         let err_summary = format_apply_summary(&state, true);
         assert!(err_summary.contains("↩ vm-02  rolled back\n"));
         assert!(err_summary.contains("\n✗ vm-02: check 'api' failed: HTTP 502\n"));
+
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiscovered {
+                host: "vm-03".to_string(),
+                wave: 0,
+                arch: "x86_64-linux".to_string(),
+                build_on_target: false,
+            },
+        });
+        for name in ["unit-a", "unit-b"] {
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostCheckResult {
+                    host: "vm-03".to_string(),
+                    name: name.to_string(),
+                    passed: false,
+                    elapsed_ms: 10,
+                    message: "state is 'failed', expected 'active'".to_string(),
+                },
+            });
+        }
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "vm-03".to_string(),
+                phase: HostPhase::Failed,
+                detail: Some(
+                    "check 'unit-a' failed: state is 'failed', expected 'active'; host did not recover"
+                        .to_string(),
+                ),
+            },
+        });
+        let multi_summary = format_apply_summary(&state, true);
+        assert_eq!(multi_summary.matches("check 'unit-a' failed").count(), 1);
+        assert_eq!(multi_summary.matches("check 'unit-b' failed").count(), 1);
     }
 
     #[test]

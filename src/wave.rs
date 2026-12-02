@@ -125,7 +125,55 @@ pub enum HostWaveOutcome {
     Ok,
     RolledBack,
     Failed,
+    Aborted,
     LockHeld(ActivateError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveGateState {
+    halted: bool,
+    paused: bool,
+}
+
+/// Cooperative gate guarding the transition from non-mutating transfer to activation.
+#[derive(Debug, Clone)]
+pub struct WaveGate {
+    rx: watch::Receiver<WaveGateState>,
+}
+
+impl WaveGate {
+    /// Returns true if the wave has already been halted.
+    pub fn is_halted(&self) -> bool {
+        self.rx.borrow().halted
+    }
+
+    /// Resolves once the wave is halted by fail-fast, abort, or interrupt.
+    pub async fn wait_until_halted(&mut self) {
+        loop {
+            if self.rx.borrow_and_update().halted {
+                return;
+            }
+            if self.rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Waits while the wave is paused and returns `false` if activation must abort.
+    pub async fn wait_for_activation_clearance(&mut self) -> bool {
+        loop {
+            let state = *self.rx.borrow_and_update();
+            if state.halted {
+                return false;
+            }
+            if !state.paused {
+                return true;
+            }
+            if self.rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
 }
 
 /// Aggregated summary returned when `run_waves` finishes.
@@ -134,6 +182,7 @@ pub struct WaveRunOutcome {
     pub ok: usize,
     pub failed: usize,
     pub rolled_back: usize,
+    pub aborted_hosts: usize,
     pub lock_err: Option<ActivateError>,
     pub circuit_breaker_tripped: Option<(i32, usize, usize)>,
     pub aborted: bool,
@@ -174,6 +223,7 @@ struct WaveStats {
     ok: usize,
     failed: usize,
     rolled_back: usize,
+    aborted: usize,
     lock_err: Option<ActivateError>,
     breaker_tripped: bool,
     overridden: bool,
@@ -186,8 +236,8 @@ pub async fn run_waves<T, F, Fut>(
     run_host: F,
 ) -> WaveRunOutcome
 where
-    T: Send + 'static,
-    F: Fn(T) -> Fut,
+    T: Clone + Send + 'static,
+    F: Fn(T, WaveGate) -> Fut,
     Fut: Future<Output = HostWaveOutcome> + Send + 'static,
 {
     let mut outcome = WaveRunOutcome::default();
@@ -207,9 +257,11 @@ where
 
     let mut state = RunnerState::new(cfg);
     let wave_ids: Vec<i32> = waves.iter().map(|g| g.wave).collect();
+    let wave_sizes: Vec<usize> = waves.iter().map(|g| g.items.len()).collect();
 
     for (idx, group) in waves.into_iter().enumerate() {
         if state.interrupted || state.aborted {
+            outcome.aborted_hosts += wave_sizes[idx..].iter().sum::<usize>();
             emit_aborted_waves(&state.events, &wave_ids[idx..]);
             break;
         }
@@ -218,12 +270,14 @@ where
         outcome.ok += stats.ok;
         outcome.failed += stats.failed;
         outcome.rolled_back += stats.rolled_back;
+        outcome.aborted_hosts += stats.aborted;
         if outcome.lock_err.is_none() {
             outcome.lock_err = stats.lock_err;
         }
 
         if state.interrupted {
             outcome.interrupted = true;
+            outcome.aborted_hosts += wave_sizes[idx + 1..].iter().sum::<usize>();
             state.events.emit(PlutoEvent::WaveState {
                 wave: group.wave,
                 status: WaveStatus::Aborted,
@@ -237,6 +291,7 @@ where
 
         if state.aborted {
             outcome.aborted = true;
+            outcome.aborted_hosts += wave_sizes[idx + 1..].iter().sum::<usize>();
             state.events.emit(PlutoEvent::WaveState {
                 wave: group.wave,
                 status: WaveStatus::Aborted,
@@ -249,6 +304,7 @@ where
         }
 
         if stats.breaker_tripped && !stats.overridden {
+            outcome.aborted_hosts += wave_sizes[idx + 1..].iter().sum::<usize>();
             emit_aborted_waves(&state.events, &wave_ids[idx + 1..]);
             outcome.circuit_breaker_tripped = Some((group.wave, stats.failed, stats.rolled_back));
             break;
@@ -270,6 +326,7 @@ where
                 } else {
                     outcome.aborted = true;
                 }
+                outcome.aborted_hosts += wave_sizes[idx + 1..].iter().sum::<usize>();
                 emit_aborted_waves(&state.events, &wave_ids[idx + 1..]);
                 break;
             }
@@ -312,22 +369,21 @@ async fn execute_single_wave<T, F, Fut>(
     run_host: &F,
 ) -> WaveStats
 where
-    T: Send + 'static,
-    F: Fn(T) -> Fut,
+    T: Clone + Send + 'static,
+    F: Fn(T, WaveGate) -> Fut,
     Fut: Future<Output = HostWaveOutcome> + Send + 'static,
 {
     let mut queue: VecDeque<T> = items.into();
-    let mut in_flight: JoinSet<HostWaveOutcome> = JoinSet::new();
+    let mut aborted_items: Vec<T> = Vec::new();
+    let mut in_flight: JoinSet<(T, HostWaveOutcome)> = JoinSet::new();
     let mut stats = WaveStats::default();
     let limit = state.policy.max_failures_for_wave(wave);
-
-    state.events.emit(PlutoEvent::WaveState {
-        wave,
-        status: WaveStatus::Active,
-        ok: 0,
-        failed: 0,
-        rolled_back: 0,
+    let (gate_tx, gate_rx) = watch::channel(WaveGateState {
+        halted: false,
+        paused: state.paused,
     });
+
+    emit_wave_state(&state.events, wave, WaveStatus::Active, &stats);
 
     loop {
         if state.is_shutting_down() {
@@ -337,41 +393,25 @@ where
         let stop_launching = state.interrupted
             || state.aborted
             || (state.policy.fail_fast && stats.breaker_tripped && !stats.overridden);
+        sync_wave_gate(&gate_tx, stop_launching, state.paused);
         while !stop_launching && !state.paused && in_flight.len() < state.policy.concurrency {
             let Some(item) = queue.pop_front() else {
                 break;
             };
-            in_flight.spawn(run_host(item));
+            let requeue = item.clone();
+            let fut = run_host(item, WaveGate { rx: gate_rx.clone() });
+            in_flight.spawn(async move { (requeue, fut.await) });
         }
 
         if in_flight.is_empty() {
-            if (stop_launching || queue.is_empty())
-                && stats.breaker_tripped
-                && !stats.overridden
-                && !state.interrupted
-                && !state.aborted
-            {
-                state.events.emit(PlutoEvent::WaveState {
-                    wave,
-                    status: WaveStatus::CircuitBreakerTripped,
-                    ok: stats.ok,
-                    failed: stats.failed,
-                    rolled_back: stats.rolled_back,
-                });
-                if wait_for_breaker_override(state, wave, &stats).await {
-                    stats.overridden = true;
-                    state.events.emit(PlutoEvent::WaveState {
-                        wave,
-                        status: WaveStatus::Active,
-                        ok: stats.ok,
-                        failed: stats.failed,
-                        rolled_back: stats.rolled_back,
-                    });
+            if should_trip_breaker(state, &stats, stop_launching, queue.is_empty()) {
+                if handle_breaker_override(state, wave, &mut stats, &mut queue, &mut aborted_items)
+                    .await
+                {
                     continue;
                 }
                 break;
             }
-
             if stop_launching || (queue.is_empty() && !state.paused) {
                 break;
             }
@@ -380,19 +420,12 @@ where
         let control_open = state.control_rx.is_some();
         tokio::select! {
             Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                record_host_result(&mut stats, res);
-                let total_bad = stats.failed + stats.rolled_back;
-                if total_bad > limit && !stats.overridden {
+                record_host_result(&mut stats, &mut aborted_items, res);
+                if stats.failed + stats.rolled_back > limit && !stats.overridden {
                     stats.breaker_tripped = true;
                 }
                 let status = if state.paused { WaveStatus::Paused } else { WaveStatus::Active };
-                state.events.emit(PlutoEvent::WaveState {
-                    wave,
-                    status,
-                    ok: stats.ok,
-                    failed: stats.failed,
-                    rolled_back: stats.rolled_back,
-                });
+                emit_wave_state(&state.events, wave, status, &stats);
             }
             msg = recv_control(&mut state.control_rx), if control_open => {
                 handle_active_control(state, wave, &stats, msg);
@@ -405,18 +438,79 @@ where
         }
     }
 
+    stats.aborted += queue.len();
     stats
 }
 
-fn record_host_result(
+fn should_trip_breaker(
+    state: &RunnerState,
+    stats: &WaveStats,
+    stop_launching: bool,
+    queue_empty: bool,
+) -> bool {
+    (stop_launching || queue_empty)
+        && stats.breaker_tripped
+        && !stats.overridden
+        && !state.interrupted
+        && !state.aborted
+}
+
+async fn handle_breaker_override<T>(
+    state: &mut RunnerState,
+    wave: i32,
     stats: &mut WaveStats,
-    res: Result<HostWaveOutcome, tokio::task::JoinError>,
+    queue: &mut VecDeque<T>,
+    aborted_items: &mut Vec<T>,
+) -> bool {
+    emit_wave_state(&state.events, wave, WaveStatus::CircuitBreakerTripped, stats);
+    if !wait_for_breaker_override(state, wave, stats).await {
+        return false;
+    }
+    for item in aborted_items.drain(..).rev() {
+        queue.push_front(item);
+    }
+    stats.aborted = 0;
+    stats.overridden = true;
+    emit_wave_state(&state.events, wave, WaveStatus::Active, stats);
+    true
+}
+
+fn emit_wave_state(events: &EventSender, wave: i32, status: WaveStatus, stats: &WaveStats) {
+    events.emit(PlutoEvent::WaveState {
+        wave,
+        status,
+        ok: stats.ok,
+        failed: stats.failed,
+        rolled_back: stats.rolled_back,
+    });
+}
+
+fn sync_wave_gate(tx: &watch::Sender<WaveGateState>, halted: bool, paused: bool) {
+    tx.send_if_modified(|cur| {
+        let next = WaveGateState { halted, paused };
+        if *cur != next {
+            *cur = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn record_host_result<T>(
+    stats: &mut WaveStats,
+    aborted_items: &mut Vec<T>,
+    res: Result<(T, HostWaveOutcome), tokio::task::JoinError>,
 ) {
     match res {
-        Ok(HostWaveOutcome::Ok) => stats.ok += 1,
-        Ok(HostWaveOutcome::RolledBack) => stats.rolled_back += 1,
-        Ok(HostWaveOutcome::Failed) => stats.failed += 1,
-        Ok(HostWaveOutcome::LockHeld(err)) => {
+        Ok((_, HostWaveOutcome::Ok)) => stats.ok += 1,
+        Ok((_, HostWaveOutcome::RolledBack)) => stats.rolled_back += 1,
+        Ok((_, HostWaveOutcome::Failed)) => stats.failed += 1,
+        Ok((item, HostWaveOutcome::Aborted)) => {
+            stats.aborted += 1;
+            aborted_items.push(item);
+        }
+        Ok((_, HostWaveOutcome::LockHeld(err))) => {
             stats.failed += 1;
             if stats.lock_err.is_none() {
                 stats.lock_err = Some(err);
@@ -688,7 +782,7 @@ mod tests {
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
-            move |host| {
+            move |host, _| {
                 let s = Arc::clone(&started_ref);
                 async move {
                     s.lock().unwrap().push(host);
@@ -753,7 +847,7 @@ mod tests {
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
-            move |_| {
+            move |_, _| {
                 let c = Arc::clone(&default_count_ref);
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -784,7 +878,7 @@ mod tests {
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
-            move |_| {
+            move |_, _| {
                 let c = Arc::clone(&ff_count_ref);
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -849,7 +943,7 @@ mod tests {
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
-            |host| async move {
+            |host, _| async move {
                 if host == "c1" {
                     HostWaveOutcome::Failed
                 } else {
@@ -912,7 +1006,7 @@ mod tests {
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
-            |_| async move {
+            |_, _| async move {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 HostWaveOutcome::Ok
             },
@@ -945,7 +1039,7 @@ mod tests {
                 shutdown,
                 interactive_pause_tty: false,
             },
-            move |_| {
+            move |_, _| {
                 let s = Arc::clone(&shut_clone);
                 async move {
                     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -957,6 +1051,230 @@ mod tests {
         .await;
 
         assert!(outcome.interrupted);
+        assert_eq!(outcome.ok, 1);
+    }
+
+    #[tokio::test]
+    async fn in_flight_transfer_peer_aborts_before_activation_when_wave_halts() {
+        let (tx, _rx) = EventBus::channel();
+        let mut policy = base_policy();
+        policy.concurrency = 3;
+        policy.wave_max_failures = 0;
+        policy.fail_fast = true;
+
+        let waves = vec![WaveGroup {
+            wave: 1,
+            items: vec!["h1", "h2", "h3"],
+        }];
+
+        let peer_in_transfer = Arc::new(Notify::new());
+        let peer_in_transfer_ref = Arc::clone(&peer_in_transfer);
+        let release_h3_transfer = Arc::new(Notify::new());
+        let release_h3_ref = Arc::clone(&release_h3_transfer);
+        let activated = Arc::new(Mutex::new(Vec::new()));
+        let activated_ref = Arc::clone(&activated);
+
+        let outcome = run_waves(
+            waves,
+            WaveRunnerConfig {
+                policy,
+                events: tx,
+                control_rx: None,
+                shutdown: Arc::new(Notify::new()),
+                interactive_pause_tty: false,
+            },
+            move |host, mut gate| {
+                let peer_ready = Arc::clone(&peer_in_transfer_ref);
+                let release_h3 = Arc::clone(&release_h3_ref);
+                let act = Arc::clone(&activated_ref);
+                async move {
+                    match host {
+                        "h1" => {
+                            peer_ready.notified().await;
+                            act.lock().unwrap().push(host);
+                            release_h3.notify_waiters();
+                            HostWaveOutcome::Failed
+                        }
+                        "h2" => {
+                            peer_ready.notify_one();
+                            tokio::select! {
+                                biased;
+                                () = gate.wait_until_halted() => return HostWaveOutcome::Aborted,
+                                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                            }
+                            if !gate.wait_for_activation_clearance().await {
+                                return HostWaveOutcome::Aborted;
+                            }
+                            act.lock().unwrap().push(host);
+                            HostWaveOutcome::Ok
+                        }
+                        _ => {
+                            release_h3.notified().await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if !gate.wait_for_activation_clearance().await {
+                                return HostWaveOutcome::Aborted;
+                            }
+                            act.lock().unwrap().push(host);
+                            HostWaveOutcome::Ok
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(activated.lock().unwrap().as_slice(), &["h1"]);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.ok, 0);
+        assert_eq!(outcome.aborted_hosts, 2);
+        assert_eq!(outcome.circuit_breaker_tripped, Some((1, 1, 0)));
+    }
+
+    #[tokio::test]
+    async fn override_circuit_breaker_requeues_aborted_in_flight_hosts() {
+        let (tx, mut rx) = EventBus::channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let mut policy = base_policy();
+        policy.concurrency = 2;
+        policy.wave_max_failures = 0;
+        policy.fail_fast = true;
+
+        let waves = vec![WaveGroup {
+            wave: 1,
+            items: vec!["h1", "h2", "h3"],
+        }];
+
+        let driver = tokio::spawn(async move {
+            while let Some(env) = rx.recv().await {
+                if matches!(
+                    env.event,
+                    PlutoEvent::WaveState {
+                        wave: 1,
+                        status: WaveStatus::CircuitBreakerTripped,
+                        ..
+                    }
+                ) {
+                    let _ = ctrl_tx
+                        .send(ControlMsg::OverrideCircuitBreaker { wave: 1 })
+                        .await;
+                }
+            }
+        });
+
+        let h2_in_transfer = Arc::new(Notify::new());
+        let h2_in_transfer_ref = Arc::clone(&h2_in_transfer);
+        let h2_attempts = Arc::new(AtomicUsize::new(0));
+        let h2_attempts_ref = Arc::clone(&h2_attempts);
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let completed_ref = Arc::clone(&completed);
+
+        let outcome = run_waves(
+            waves,
+            WaveRunnerConfig {
+                policy,
+                events: tx,
+                control_rx: Some(ctrl_rx),
+                shutdown: Arc::new(Notify::new()),
+                interactive_pause_tty: false,
+            },
+            move |host, mut gate| {
+                let notify = Arc::clone(&h2_in_transfer_ref);
+                let attempts = Arc::clone(&h2_attempts_ref);
+                let done = Arc::clone(&completed_ref);
+                async move {
+                    match host {
+                        "h1" => {
+                            notify.notified().await;
+                            HostWaveOutcome::Failed
+                        }
+                        "h2" => {
+                            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                notify.notify_one();
+                                tokio::select! {
+                                    biased;
+                                    () = gate.wait_until_halted() => return HostWaveOutcome::Aborted,
+                                    () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                                }
+                            }
+                            if !gate.wait_for_activation_clearance().await {
+                                return HostWaveOutcome::Aborted;
+                            }
+                            done.lock().unwrap().push(host);
+                            HostWaveOutcome::Ok
+                        }
+                        _ => {
+                            done.lock().unwrap().push(host);
+                            HostWaveOutcome::Ok
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        let _ = driver.await;
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.ok, 2);
+        assert_eq!(outcome.aborted_hosts, 0);
+        assert_eq!(outcome.circuit_breaker_tripped, None);
+        let mut ran = completed.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(ran, vec!["h2", "h3"]);
+    }
+
+    #[tokio::test]
+    async fn wave_gate_pauses_peer_between_transfer_and_activation_until_resumed() {
+        let (tx, _rx) = EventBus::channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let mut policy = base_policy();
+        policy.concurrency = 2;
+
+        let waves = vec![WaveGroup {
+            wave: 1,
+            items: vec!["h1"],
+        }];
+
+        let entered_gate = Arc::new(Notify::new());
+        let entered_gate_ref = Arc::clone(&entered_gate);
+        let activated = Arc::new(AtomicUsize::new(0));
+        let activated_ref = Arc::clone(&activated);
+
+        let driver_activated = Arc::clone(&activated);
+        let driver = tokio::spawn(async move {
+            ctrl_tx.send(ControlMsg::PauseWaves).await.unwrap();
+            entered_gate.notified().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(driver_activated.load(Ordering::SeqCst), 0);
+            ctrl_tx.send(ControlMsg::ResumeWaves).await.unwrap();
+        });
+
+        let outcome = run_waves(
+            waves,
+            WaveRunnerConfig {
+                policy,
+                events: tx,
+                control_rx: Some(ctrl_rx),
+                shutdown: Arc::new(Notify::new()),
+                interactive_pause_tty: false,
+            },
+            move |_, mut gate| {
+                let entered = Arc::clone(&entered_gate_ref);
+                let act = Arc::clone(&activated_ref);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    entered.notify_one();
+                    if !gate.wait_for_activation_clearance().await {
+                        return HostWaveOutcome::Aborted;
+                    }
+                    act.fetch_add(1, Ordering::SeqCst);
+                    HostWaveOutcome::Ok
+                }
+            },
+        )
+        .await;
+
+        driver.await.unwrap();
+        assert_eq!(activated.load(Ordering::SeqCst), 1);
         assert_eq!(outcome.ok, 1);
     }
 }

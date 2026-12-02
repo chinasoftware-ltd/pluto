@@ -434,6 +434,8 @@ async fn run_local_command(script: &str, timeout: Duration) -> Result<String, St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| format!("command timed out after {}s", timeout.as_secs()))?
