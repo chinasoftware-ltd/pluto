@@ -34,6 +34,9 @@ pub struct TargetArgs {
     #[arg(long, global = true)]
     pub build_on_target: bool,
 
+    #[arg(short = 'i', long, global = true)]
+    pub interactive: bool,
+
     #[arg(long, global = true, value_enum, value_name = "MODE")]
     pub output: Option<OutputMode>,
 
@@ -45,23 +48,50 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    /// Resolves the output mode using stdout TTY detection when `--output` is omitted.
+    /// Resolves the CLI output mode (`plain`, `json`, or `tui`).
     pub fn effective_output(&self) -> OutputMode {
         if let Some(mode) = self.output {
             return mode;
         }
-        if std::io::stdout().is_terminal() {
+        if self.interactive {
             OutputMode::Tui
         } else {
             OutputMode::Plain
         }
     }
+
+    /// Resolves the concrete frontend mode, using inline live output on interactive TTYs by default.
+    pub fn effective_ui_mode(&self) -> UiMode {
+        if let Some(mode) = self.output {
+            return match mode {
+                OutputMode::Tui => UiMode::Tui,
+                OutputMode::Plain => UiMode::Plain,
+                OutputMode::Json => UiMode::Json,
+            };
+        }
+        if self.interactive {
+            UiMode::Tui
+        } else if std::io::stdout().is_terminal() {
+            UiMode::Inline
+        } else {
+            UiMode::Plain
+        }
+    }
 }
 
-/// Output format for Pluto subcommands.
+/// Output format selectable via `--output`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputMode {
     Tui,
+    Plain,
+    Json,
+}
+
+/// Concrete frontend rendering mode chosen for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiMode {
+    Tui,
+    Inline,
     Plain,
     Json,
 }
@@ -70,7 +100,9 @@ pub enum OutputMode {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Inspect planned changes without mutating targets.
-    Plan(PlanArgs),
+    Diff(DiffArgs),
+    /// Evaluate and build closures without activating targets.
+    Build(BuildArgs),
     /// Roll out configuration changes across waves.
     Apply(ApplyArgs),
     /// Roll hosts back to a previous generation.
@@ -81,13 +113,13 @@ pub enum Command {
     Status(StatusArgs),
     /// Inspect or clear host deployment locks.
     Locks(LocksArgs),
-    /// Replay a saved run log in the TUI.
+    /// Replay a saved run log.
     Replay(ReplayArgs),
 }
 
-/// Arguments for `pluto plan`.
+/// Arguments for `pluto diff`.
 #[derive(Debug, Clone, Args)]
-pub struct PlanArgs {
+pub struct DiffArgs {
     #[arg(long)]
     pub check: bool,
 
@@ -96,6 +128,16 @@ pub struct PlanArgs {
 
     #[arg(long)]
     pub full_diff: bool,
+}
+
+/// Arguments for `pluto build`.
+#[derive(Debug, Clone, Args)]
+pub struct BuildArgs {
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+
+    #[arg(long)]
+    pub fail_fast: bool,
 }
 
 /// Arguments for `pluto apply`.
@@ -215,10 +257,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_plan_with_selectors_and_hive() {
+    fn parses_diff_and_build_with_selectors_and_hive() {
         let cli = Cli::try_parse_from([
             "pluto",
-            "plan",
+            "diff",
             "--hive",
             "./tests/fixtures/hive",
             "--on",
@@ -237,12 +279,23 @@ mod tests {
         assert_eq!(cli.target.on, vec!["@canary,!raspi-01"]);
         assert_eq!(cli.target.wave, vec![0, 1]);
         assert_eq!(cli.target.output, Some(OutputMode::Json));
+        assert_eq!(cli.target.effective_ui_mode(), UiMode::Json);
 
         match cli.command {
-            Command::Plan(args) => {
+            Command::Diff(args) => {
                 assert!(args.eval_only);
                 assert!(args.full_diff);
                 assert!(args.check);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bld = Cli::try_parse_from(["pluto", "build", "--concurrency", "4", "--fail-fast"])
+            .unwrap();
+        match bld.command {
+            Command::Build(args) => {
+                assert_eq!(args.concurrency, Some(4));
+                assert!(args.fail_fast);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -337,7 +390,10 @@ mod tests {
             })
         ));
 
-        let rp = Cli::try_parse_from(["pluto", "replay", "run-123", "--speed", "instant"]).unwrap();
+        let rp = Cli::try_parse_from(["pluto", "-i", "replay", "run-123", "--speed", "instant"]).unwrap();
+        assert!(rp.target.interactive);
+        assert_eq!(rp.target.effective_output(), OutputMode::Tui);
+        assert_eq!(TargetArgs::default().effective_output(), OutputMode::Plain);
         match rp.command {
             Command::Replay(args) => {
                 assert_eq!(args.run, "run-123");

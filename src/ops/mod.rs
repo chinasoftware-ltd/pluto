@@ -1,11 +1,15 @@
 /// Full evaluation, build, transfer, and activation rollout.
 pub mod apply;
+/// Evaluation and closure building without target activation.
+pub mod build;
+/// Strictly read-only change diffing and closure inspection.
+pub mod diff;
 /// Ad-hoc parallel command execution across hosts.
 pub mod exec;
 /// Remote host lock inspection and clearing.
 pub mod locks;
-/// Strictly read-only change planning and closure diffing.
-pub mod plan;
+/// Replays saved JSONL run logs through the frontend consumer.
+pub mod replay;
 /// Host generation rollback with health verification.
 pub mod rollback;
 /// Read-only fleet status probing.
@@ -13,11 +17,14 @@ pub mod status;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{Notify, mpsc};
 
 use crate::cli::TargetArgs;
 use crate::config::UserConfig;
 use crate::eval::NixEvaluator;
-use crate::events::EventSender;
+use crate::events::{ControlMsg, EventSender};
 
 /// Shared context passed into fleet operation runners.
 pub struct OpsContext<'a> {
@@ -26,6 +33,15 @@ pub struct OpsContext<'a> {
     pub evaluator: &'a NixEvaluator,
     pub events: EventSender,
     pub run_id: &'a str,
+    pub control_rx: Mutex<Option<mpsc::Receiver<ControlMsg>>>,
+    pub shutdown: Arc<Notify>,
+}
+
+impl OpsContext<'_> {
+    /// Takes the optional operator control channel receiver once for the wave runner.
+    pub fn take_control_rx(&self) -> Option<mpsc::Receiver<ControlMsg>> {
+        self.control_rx.lock().ok().and_then(|mut g| g.take())
+    }
 }
 
 /// Resolves a short git revision (with `-dirty` suffix if modified) for a local flake path.

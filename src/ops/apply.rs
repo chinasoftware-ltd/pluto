@@ -4,15 +4,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::activate::{self, ActivateRequest, ActivateStatus};
 use crate::build::{self, BuildContext, BuildMode, BuildPlanItem};
 use crate::cli::{ApplyArgs, OutputMode};
 use crate::config::{HiveMeta, NodeMeta};
-use crate::error::{ActivateError, EvalError, PlutoError};
-use crate::events::{DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent};
+use crate::error::{ActivateError, PlutoError};
+use crate::events::{
+    ControlMsg, DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent,
+};
 use crate::eval::{EvalOptions, EvaluatedHost};
 use crate::ops::{OpsContext, resolve_git_rev};
 use crate::selector::HostSelector;
@@ -75,25 +77,20 @@ pub async fn run_apply(
         .await?;
 
     if !eval_report.errors.is_empty() {
-        let mut summary = Vec::new();
         for (host, err) in &eval_report.errors {
             ctx.events.emit(PlutoEvent::HostPhase {
                 host: host.clone(),
                 phase: HostPhase::Failed,
                 detail: Some(err.clone()),
             });
-            summary.push(format!("{host}: {err}"));
         }
         ctx.events.emit(PlutoEvent::RunFinished {
             exit_code: 2,
             duration_ms: started.elapsed().as_millis() as u64,
         });
-        return Err(EvalError::CommandFailed {
-            program: "nix-eval-jobs".to_string(),
-            code: 1,
-            stderr: summary.join("; "),
-        }
-        .into());
+        return Err(PlutoError::EvalFailures {
+            count: eval_report.errors.len(),
+        });
     }
 
     for (name, job) in &eval_report.jobs {
@@ -181,7 +178,8 @@ pub async fn run_apply(
         interactive_pause_tty: std::io::stdin().is_terminal()
             && ctx.target.effective_output() != OutputMode::Json,
     };
-    let outcome = execute_activations(&batch).await;
+    let control_rx = ctx.take_control_rx();
+    let outcome = execute_activations(&batch, control_rx, Arc::clone(&ctx.shutdown)).await;
     finish_apply_outcome(outcome, &ctx.events, started)
 }
 
@@ -343,7 +341,11 @@ struct ActivationBatch<'a> {
     interactive_pause_tty: bool,
 }
 
-async fn execute_activations(batch: &ActivationBatch<'_>) -> WaveRunOutcome {
+async fn execute_activations(
+    batch: &ActivationBatch<'_>,
+    control_rx: Option<tokio::sync::mpsc::Receiver<ControlMsg>>,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> WaveRunOutcome {
     let policy = WavePolicy::from_rollout(&batch.hive_meta.rollout, batch.args);
     let node_meta = batch.node_meta;
     let waves = wave::partition_waves(
@@ -353,8 +355,11 @@ async fn execute_activations(batch: &ActivationBatch<'_>) -> WaveRunOutcome {
         |item| node_meta[&item.host].wave,
     );
 
-    let shutdown = Arc::new(Notify::new());
-    let sig_handle = spawn_sigint_handler(Arc::clone(&shutdown));
+    let sig_handle = if control_rx.is_none() {
+        Some(spawn_sigint_handler(Arc::clone(&shutdown)))
+    } else {
+        None
+    };
 
     let hive_meta = Arc::new(batch.hive_meta.clone());
     let node_map = Arc::new(batch.node_meta.clone());
@@ -370,7 +375,7 @@ async fn execute_activations(batch: &ActivationBatch<'_>) -> WaveRunOutcome {
         WaveRunnerConfig {
             policy,
             events: batch.events.clone(),
-            control_rx: None,
+            control_rx,
             shutdown,
             interactive_pause_tty: batch.interactive_pause_tty,
         },
@@ -417,11 +422,13 @@ async fn execute_activations(batch: &ActivationBatch<'_>) -> WaveRunOutcome {
     )
     .await;
 
-    sig_handle.abort();
+    if let Some(handle) = sig_handle {
+        handle.abort();
+    }
     outcome
 }
 
-fn spawn_sigint_handler(shutdown: Arc<Notify>) -> tokio::task::JoinHandle<()> {
+fn spawn_sigint_handler(shutdown: Arc<tokio::sync::Notify>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             eprintln!(

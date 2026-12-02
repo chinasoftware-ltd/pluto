@@ -19,6 +19,7 @@ pub struct WavePolicy {
     pub canary_max_failures: usize,
     pub wave_max_failures: usize,
     pub pause_between_waves: bool,
+    pub fail_fast: bool,
 }
 
 impl WavePolicy {
@@ -35,6 +36,7 @@ impl WavePolicy {
             canary_max_failures,
             wave_max_failures,
             pause_between_waves: args.pause_between_waves,
+            fail_fast: args.fail_fast,
         }
     }
 
@@ -332,8 +334,9 @@ where
             state.interrupted = true;
         }
 
-        let stop_launching =
-            state.interrupted || state.aborted || (stats.breaker_tripped && !stats.overridden);
+        let stop_launching = state.interrupted
+            || state.aborted
+            || (state.policy.fail_fast && stats.breaker_tripped && !stats.overridden);
         while !stop_launching && !state.paused && in_flight.len() < state.policy.concurrency {
             let Some(item) = queue.pop_front() else {
                 break;
@@ -342,7 +345,8 @@ where
         }
 
         if in_flight.is_empty() {
-            if stats.breaker_tripped
+            if (stop_launching || queue.is_empty())
+                && stats.breaker_tripped
                 && !stats.overridden
                 && !state.interrupted
                 && !state.aborted
@@ -615,6 +619,7 @@ mod tests {
             canary_max_failures: 0,
             wave_max_failures: 1,
             pause_between_waves: false,
+            fail_fast: false,
         }
     }
 
@@ -720,30 +725,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mid_wave_circuit_breaker_stops_queued_hosts() {
+    async fn current_wave_finishes_by_default_and_fail_fast_stops_mid_wave() {
         let (tx, _rx) = EventBus::channel();
-        let mut policy = base_policy();
-        policy.concurrency = 1;
-        policy.wave_max_failures = 0;
+        let mut default_policy = base_policy();
+        default_policy.concurrency = 1;
+        default_policy.wave_max_failures = 0;
 
-        let waves = vec![WaveGroup {
-            wave: 1,
-            items: vec!["h1", "h2", "h3"],
-        }];
-        let count = Arc::new(AtomicUsize::new(0));
-        let count_ref = Arc::clone(&count);
+        let waves = vec![
+            WaveGroup {
+                wave: 1,
+                items: vec!["h1", "h2", "h3"],
+            },
+            WaveGroup {
+                wave: 2,
+                items: vec!["h4"],
+            },
+        ];
+        let default_count = Arc::new(AtomicUsize::new(0));
+        let default_count_ref = Arc::clone(&default_count);
 
-        let outcome = run_waves(
-            waves,
+        let default_outcome = run_waves(
+            waves.clone(),
             WaveRunnerConfig {
-                policy,
+                policy: default_policy,
                 events: tx,
                 control_rx: None,
                 shutdown: Arc::new(Notify::new()),
                 interactive_pause_tty: false,
             },
             move |_| {
-                let c = Arc::clone(&count_ref);
+                let c = Arc::clone(&default_count_ref);
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
                     HostWaveOutcome::Failed
@@ -752,8 +763,39 @@ mod tests {
         )
         .await;
 
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert_eq!(outcome.circuit_breaker_tripped, Some((1, 1, 0)));
+        assert_eq!(default_count.load(Ordering::SeqCst), 3);
+        assert_eq!(default_outcome.circuit_breaker_tripped, Some((1, 3, 0)));
+
+        let (tx2, _rx2) = EventBus::channel();
+        let mut ff_policy = base_policy();
+        ff_policy.concurrency = 1;
+        ff_policy.wave_max_failures = 0;
+        ff_policy.fail_fast = true;
+
+        let ff_count = Arc::new(AtomicUsize::new(0));
+        let ff_count_ref = Arc::clone(&ff_count);
+
+        let ff_outcome = run_waves(
+            waves,
+            WaveRunnerConfig {
+                policy: ff_policy,
+                events: tx2,
+                control_rx: None,
+                shutdown: Arc::new(Notify::new()),
+                interactive_pause_tty: false,
+            },
+            move |_| {
+                let c = Arc::clone(&ff_count_ref);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    HostWaveOutcome::Failed
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(ff_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ff_outcome.circuit_breaker_tripped, Some((1, 1, 0)));
     }
 
     #[tokio::test]
