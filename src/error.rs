@@ -33,6 +33,9 @@ pub enum PlutoError {
     #[snafu(display("{count} host(s) failed"))]
     HostFailures { count: usize },
 
+    #[snafu(display("{count} host(s) failed evaluation"))]
+    EvalFailures { count: usize },
+
     #[snafu(display("{count} host(s) have pending changes"))]
     DriftDetected { count: usize },
 
@@ -62,13 +65,14 @@ impl PlutoError {
             Self::Config { .. }
             | Self::Selector { .. }
             | Self::Eval { .. }
+            | Self::EvalFailures { .. }
             | Self::DriftDetected { .. }
             | Self::UnimplementedCommand { .. } => 2,
             Self::Ops { source } => source.exit_code(),
             Self::Build { source } => source.exit_code(),
             Self::Activate { source } => source.exit_code(),
+            Self::Event { source } => source.exit_code(),
             Self::Ssh { .. }
-            | Self::Event { .. }
             | Self::HostFailures { .. }
             | Self::CircuitBreakerTripped { .. }
             | Self::Aborted => 1,
@@ -243,7 +247,7 @@ pub enum SshError {
     },
 }
 
-/// Errors encountered by the event recorder.
+/// Errors encountered by the event recorder and run log replay loader.
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum EventError {
@@ -258,6 +262,32 @@ pub enum EventError {
         path: PathBuf,
         source: std::io::Error,
     },
+
+    #[snafu(display("run log '{spec}' not found"))]
+    RunLogNotFound { spec: String },
+
+    #[snafu(display("failed to read run log {path}: {source}", path = path.display()))]
+    ReadRunLog {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("failed to parse run log {path} line {line}: {source}", path = path.display()))]
+    ParseRunLog {
+        path: PathBuf,
+        line: usize,
+        source: serde_json::Error,
+    },
+}
+
+impl EventError {
+    /// Returns the CLI exit code for this event error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::RunLogNotFound { .. } => 2,
+            Self::CreateStateDir { .. } | Self::WriteRunLog { .. } | Self::ReadRunLog { .. } | Self::ParseRunLog { .. } => 1,
+        }
+    }
 }
 
 /// Errors encountered during fleet operations.
@@ -409,6 +439,15 @@ mod tests {
         );
         assert_eq!(PlutoError::Aborted.exit_code(), 1);
         assert_eq!(PlutoError::DriftDetected { count: 3 }.exit_code(), 2);
+        assert_eq!(
+            PlutoError::Event {
+                source: EventError::RunLogNotFound {
+                    spec: "missing".into(),
+                }
+            }
+            .exit_code(),
+            2
+        );
         assert_eq!(PlutoError::Eval { source: EvalError::MissingHostName }.exit_code(), 2);
         assert_eq!(
             PlutoError::Activate {

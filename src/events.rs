@@ -34,7 +34,9 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeployMode {
-    Plan,
+    #[serde(alias = "plan")]
+    Diff,
+    Build,
     Apply,
     Rollback,
     Exec,
@@ -383,7 +385,8 @@ pub fn generate_run_id() -> String {
     format!("{ts}-{pid:x}-{seq}")
 }
 
-fn default_runs_dir() -> PathBuf {
+/// Returns the default directory storing JSONL run logs.
+pub fn default_runs_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(xdg).join("pluto/runs");
     }
@@ -734,6 +737,14 @@ impl AppState {
             scope: scope.to_string(),
             message: message.into(),
         });
+    }
+
+    /// Returns the first host currently waiting on SSH touch authentication, if any.
+    pub fn active_auth_touch_host(&self) -> Option<&str> {
+        self.hosts
+            .values()
+            .find(|h| h.auth_touch_since.is_some())
+            .map(|h| h.name.as_str())
     }
 }
 
