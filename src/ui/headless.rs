@@ -9,6 +9,7 @@ use crate::events::{
     AppState, DeployMode, EventEnvelope, EventReceiver, HostPhase, HostView, LogStream,
     PlutoEvent, RunRecorder, WaveStatus,
 };
+use crate::ui::theme::format_elapsed;
 
 /// Spawns the event consumer task that records, reduces, and renders run events.
 pub fn run_event_consumer(
@@ -64,8 +65,10 @@ fn render_streaming_event(state: &AppState, env: &EventEnvelope, mode: OutputMod
             host,
             phase,
             detail,
-        } if matches!(state.mode, Some(DeployMode::Apply | DeployMode::Rollback))
-            && is_deploy_headline_phase(*phase) =>
+        } if matches!(
+            state.mode,
+            Some(DeployMode::Apply | DeployMode::Rollback | DeployMode::Build)
+        ) && is_deploy_headline_phase(*phase) =>
         {
             match detail.as_deref() {
                 Some(d) if !d.is_empty() => println!("[{host}] {phase:?}: {d}"),
@@ -100,7 +103,8 @@ fn render_streaming_event(state: &AppState, env: &EventEnvelope, mode: OutputMod
             );
         }
         PlutoEvent::RunFinished { .. } => match state.mode {
-            Some(DeployMode::Plan) => print!("{}", format_plan_summary(state, no_color)),
+            Some(DeployMode::Diff) => print!("{}", format_diff_summary(state, no_color)),
+            Some(DeployMode::Build) => print!("{}", format_build_summary(state, no_color)),
             Some(DeployMode::Status) => print!("{}", format_status_table(state, no_color)),
             Some(DeployMode::Locks) => print!("{}", format_locks_table(state, no_color)),
             Some(DeployMode::Exec) => print!("{}", format_exec_summary(state)),
@@ -366,8 +370,8 @@ pub fn group_host_diffs(state: &AppState) -> Vec<DiffGroup> {
     groups
 }
 
-/// Formats grouped `pluto plan` diffs, unchanged skips, and host failures.
-pub fn format_plan_summary(state: &AppState, no_color: bool) -> String {
+/// Formats grouped `pluto diff` diffs, unchanged skips, and host failures.
+pub fn format_diff_summary(state: &AppState, no_color: bool) -> String {
     let mut out = String::new();
     let total = state.hosts.len();
     let changed_groups = group_host_diffs(state);
@@ -386,7 +390,7 @@ pub fn format_plan_summary(state: &AppState, no_color: bool) -> String {
 
     let _ = writeln!(
         out,
-        "Plan for {} ({} total: {} to update, {} unchanged, {} failed):",
+        "Diff for {} ({} total: {} to update, {} unchanged, {} failed):",
         state.hive,
         total,
         changed_count,
@@ -438,14 +442,15 @@ pub fn format_plan_summary(state: &AppState, no_color: bool) -> String {
     }
 
     if !failed.is_empty() {
-        let _ = writeln!(out, "\nFailed ({}):", failed.len());
+        let _ = writeln!(out);
         for host in failed {
-            let reason = host.detail.as_deref().unwrap_or("failed");
+            let reason = host.detail.as_deref().unwrap_or("failed").trim();
             let _ = writeln!(
                 out,
-                "  {}: {}",
-                colorize(&host.name, "31", no_color),
-                sanitize_table_cell(reason)
+                "{} {}: {}",
+                colorize("✗", "31;1", no_color),
+                colorize(&host.name, "1", no_color),
+                colorize(reason, "31", no_color),
             );
         }
     }
@@ -453,69 +458,183 @@ pub fn format_plan_summary(state: &AppState, no_color: bool) -> String {
     out
 }
 
-/// Formats a summary table for `apply` and `rollback` runs.
-pub fn format_apply_summary(state: &AppState, no_color: bool) -> String {
+/// Formats a clean per-host summary for `pluto build` runs.
+pub fn format_build_summary(state: &AppState, no_color: bool) -> String {
     let mut out = String::new();
-    let mode_label = match state.mode {
-        Some(DeployMode::Rollback) => "Rollback",
-        _ => "Apply",
-    };
-    let ms = state.duration_ms.unwrap_or(0);
-    let _ = writeln!(out, "{mode_label} summary ({} hosts, {ms}ms):", state.hosts.len());
     if state.hosts.is_empty() {
         let _ = writeln!(out, "No hosts matched the selector.");
         return out;
     }
 
-    let rows: Vec<[String; 5]> = state
-        .hosts
-        .values()
-        .map(|h| apply_summary_row(h, no_color))
-        .collect();
-    let headers = ["Host", "Outcome", "Checks", "Reboot", "Detail"];
-    render_table(&mut out, &headers, &rows);
+    let name_w = state.hosts.keys().map(String::len).max().unwrap_or(0);
+    for host in state.hosts.values() {
+        let _ = writeln!(out, "{}", format_build_line(host, name_w, no_color));
+    }
+    append_summary_errors(&mut out, state, no_color);
     out
 }
 
-fn apply_summary_row(host: &HostView, no_color: bool) -> [String; 5] {
-    let outcome = match host.phase {
-        HostPhase::Done => colorize("done", "32", no_color),
-        HostPhase::Skipped => colorize("skipped", "36", no_color),
-        HostPhase::RolledBack => colorize("rolled back", "33", no_color),
-        HostPhase::Failed => colorize("failed", "31", no_color),
-        other => format!("{other:?}"),
-    };
-    let checks = if host.checks.is_empty() {
-        "-".to_string()
+fn format_build_line(host: &HostView, name_w: usize, no_color: bool) -> String {
+    let mode = if host.build_on_target {
+        "on-target"
     } else {
-        let passed = host.checks.iter().filter(|c| c.passed).count();
-        format!("{passed}/{}", host.checks.len())
+        "remote"
     };
-    let reboot = if host.detail.as_deref() == Some("reboot required") {
-        colorize("yes", "33", no_color)
-    } else {
-        "no".to_string()
-    };
-    let detail = host
-        .detail
-        .as_deref()
-        .map(sanitize_table_cell)
-        .unwrap_or_else(|| "-".to_string());
-    [host.name.clone(), outcome, checks, reboot, detail]
-}
-
-fn sanitize_table_cell(raw: &str) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    const MAX_LEN: usize = 100;
-    if collapsed.chars().count() <= MAX_LEN {
-        collapsed
-    } else {
-        let truncated: String = collapsed.chars().take(MAX_LEN - 3).collect();
-        format!("{truncated}...")
+    let padded = format!("{:<name_w$}", host.name);
+    let host_label = colorize(&padded, "1", no_color);
+    match host.phase {
+        HostPhase::Done | HostPhase::Built => format!(
+            "  {} {}  {} {}",
+            colorize("✓", "32;1", no_color),
+            host_label,
+            colorize("built", "32", no_color),
+            colorize(&format!("({mode})"), "90", no_color),
+        ),
+        HostPhase::Failed => format!(
+            "  {} {}  {}",
+            colorize("✗", "31;1", no_color),
+            host_label,
+            colorize("failed", "31;1", no_color),
+        ),
+        other => format!(
+            "  {} {}  {}",
+            colorize("-", "90", no_color),
+            host_label,
+            colorize(&format!("{other:?}").to_ascii_lowercase(), "90", no_color),
+        ),
     }
 }
 
-fn format_exec_summary(state: &AppState) -> String {
+/// Formats a clean per-host summary for `apply` and `rollback` runs.
+pub fn format_apply_summary(state: &AppState, no_color: bool) -> String {
+    let mut out = String::new();
+    if state.hosts.is_empty() {
+        let _ = writeln!(out, "No hosts matched the selector.");
+        return out;
+    }
+
+    let name_w = state.hosts.keys().map(String::len).max().unwrap_or(0);
+    for host in state.hosts.values() {
+        let _ = writeln!(out, "{}", format_apply_line(host, name_w, no_color));
+    }
+    append_summary_errors(&mut out, state, no_color);
+    out
+}
+
+fn format_apply_line(host: &HostView, name_w: usize, no_color: bool) -> String {
+    let padded = format!("{:<name_w$}", host.name);
+    let host_label = colorize(&padded, "1", no_color);
+    let checks_part = format_apply_checks(host, no_color);
+    let reboot_part = if host.detail.as_deref() == Some("reboot required") {
+        format!(" {}", colorize("(reboot needed)", "33", no_color))
+    } else {
+        String::new()
+    };
+
+    match host.phase {
+        HostPhase::Done => format!(
+            "  {} {}  {}{}{}",
+            colorize("✓", "32;1", no_color),
+            host_label,
+            colorize("done", "32", no_color),
+            checks_part,
+            reboot_part,
+        ),
+        HostPhase::Skipped => format!(
+            "  {} {}  {}",
+            colorize("=", "90", no_color),
+            host_label,
+            colorize("unchanged", "90", no_color),
+        ),
+        HostPhase::RolledBack => format!(
+            "  {} {}  {}{}",
+            colorize("↩", "33;1", no_color),
+            host_label,
+            colorize("rolled back", "33;1", no_color),
+            checks_part,
+        ),
+        HostPhase::Failed => format!(
+            "  {} {}  {}{}",
+            colorize("✗", "31;1", no_color),
+            host_label,
+            colorize("failed", "31;1", no_color),
+            checks_part,
+        ),
+        HostPhase::Built | HostPhase::Queued | HostPhase::Evaluated => format!(
+            "  {} {}  {}",
+            colorize("-", "90", no_color),
+            host_label,
+            colorize("aborted", "90", no_color),
+        ),
+        other => format!(
+            "  {} {}  {}",
+            colorize("-", "90", no_color),
+            host_label,
+            colorize(&format!("{other:?}").to_ascii_lowercase(), "90", no_color),
+        ),
+    }
+}
+
+fn format_apply_checks(host: &HostView, no_color: bool) -> String {
+    if host.checks.is_empty() {
+        return String::new();
+    }
+    let passed = host.checks.iter().filter(|c| c.passed).count();
+    let total = host.checks.len();
+    let label = format!("({passed}/{total} checks)");
+    let code = if passed == total { "90" } else { "31" };
+    format!(" {}", colorize(&label, code, no_color))
+}
+
+fn append_summary_errors(out: &mut String, state: &AppState, no_color: bool) {
+    let mut entries: Vec<(String, String)> = Vec::new();
+
+    for host in state.hosts.values() {
+        let mut host_msgs: Vec<String> = Vec::new();
+        for chk in host.checks.iter().filter(|c| !c.passed) {
+            host_msgs.push(format!("check '{}' failed: {}", chk.name, chk.message));
+        }
+        if matches!(host.phase, HostPhase::Failed | HostPhase::RolledBack)
+            && let Some(raw) = host.detail.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !host_msgs.iter().any(|m| m == raw)
+        {
+            host_msgs.push(raw.to_string());
+        }
+        for msg in host_msgs {
+            entries.push((host.name.clone(), msg));
+        }
+    }
+
+    for wave in state.waves.values() {
+        if wave.status == WaveStatus::CircuitBreakerTripped {
+            entries.push((
+                format!("Wave {}", wave.wave),
+                format!(
+                    "circuit breaker tripped ({} failed, {} rolled back)",
+                    wave.failed, wave.rolled_back
+                ),
+            ));
+        }
+    }
+
+    if entries.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(out);
+    for (scope, msg) in entries {
+        let _ = writeln!(
+            out,
+            "{} {}: {}",
+            colorize("✗", "31;1", no_color),
+            colorize(&scope, "1", no_color),
+            colorize(&msg, "31", no_color),
+        );
+    }
+}
+
+/// Formats a compact summary line for `pluto exec` runs.
+pub fn format_exec_summary(state: &AppState) -> String {
     let total = state.hosts.len();
     let failed = state
         .hosts
@@ -523,8 +642,8 @@ fn format_exec_summary(state: &AppState) -> String {
         .filter(|h| h.phase == HostPhase::Failed)
         .count();
     let ok = total.saturating_sub(failed);
-    let ms = state.duration_ms.unwrap_or(0);
-    format!("Exec finished: {ok}/{total} ok, {failed} failed ({ms}ms)\n")
+    let elapsed = format_elapsed(state.duration_ms.unwrap_or(0));
+    format!("Exec finished: {ok}/{total} ok, {failed} failed ({elapsed})\n")
 }
 
 /// Formats a duration in seconds as a compact human-readable age string.
@@ -705,13 +824,30 @@ mod tests {
         });
 
         let summary = format_apply_summary(&state, true);
-        assert!(summary.contains("Apply summary (1 hosts, 1500ms)"));
-        assert!(summary.contains("vm-01"));
-        assert!(summary.contains("done"));
-        assert!(summary.contains("1/1"));
-        assert!(summary.contains("yes"));
-        assert!(!sanitize_table_cell("line1\nline2\tline3").contains('\n'));
-        assert!(sanitize_table_cell(&"a".repeat(120)).ends_with("..."));
+        assert!(!summary.contains("Applied"));
+        assert!(summary.contains("✓ vm-01  done (1/1 checks) (reboot needed)"));
+        assert!(!summary.contains("Detail"));
+
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiscovered {
+                host: "vm-02".to_string(),
+                wave: 0,
+                arch: "x86_64-linux".to_string(),
+                build_on_target: false,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "vm-02".to_string(),
+                phase: HostPhase::RolledBack,
+                detail: Some("check 'api' failed: HTTP 502".to_string()),
+            },
+        });
+        let err_summary = format_apply_summary(&state, true);
+        assert!(err_summary.contains("↩ vm-02  rolled back\n"));
+        assert!(err_summary.contains("\n✗ vm-02: check 'api' failed: HTTP 502\n"));
     }
 
     #[test]
@@ -773,10 +909,10 @@ mod tests {
     }
 
     #[test]
-    fn formats_plan_summary_with_grouped_diffs_and_unchanged() {
+    fn formats_diff_summary_with_grouped_diffs_and_unchanged() {
         let mut state = AppState {
             hive: "lab".to_string(),
-            mode: Some(DeployMode::Plan),
+            mode: Some(DeployMode::Diff),
             ..AppState::default()
         };
         let now = Utc::now();
@@ -815,10 +951,10 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].hosts, vec!["h1", "h2"]);
 
-        let plan = format_plan_summary(&state, true);
-        assert!(plan.contains("3 total: 2 to update, 1 unchanged, 0 failed"));
-        assert!(plan.contains("Unchanged (1): h3"));
-        assert!(plan.contains("[h1, h2] (2 hosts) (reboot required): +1 -0 ~0 pkgs"));
-        assert!(plan.contains("  + jq 1.7"));
+        let diff = format_diff_summary(&state, true);
+        assert!(diff.contains("3 total: 2 to update, 1 unchanged, 0 failed"));
+        assert!(diff.contains("Unchanged (1): h3"));
+        assert!(diff.contains("[h1, h2] (2 hosts) (reboot required): +1 -0 ~0 pkgs"));
+        assert!(diff.contains("  + jq 1.7"));
     }
 }
