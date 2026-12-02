@@ -60,6 +60,7 @@
               pkgs.rustfmt
               pkgs.pkg-config
               pkgs.nix-eval-jobs
+              pkgs.grype
             ];
           };
         }
@@ -92,6 +93,14 @@
               nixpkgs = instPkgs;
               builder = "my-builder";
               buildLocal = true;
+              audit = {
+                maxLockAgeDays = 14;
+                ignore = [ "firewall-disabled" ];
+                ignoreCves."CVE-2024-0001" = {
+                  reason = "not reachable";
+                  expires = "2027-01-01";
+                };
+              };
               attic = {
                 endpoint = "https://attic.vpn.internal/";
                 cache = "fleet";
@@ -126,6 +135,7 @@
               deployment.host = "10.99.0.1";
               deployment.port = 2222;
               deployment.buildLocal = false;
+              deployment.audit.ignore = [ "ssh-password-auth" ];
             };
             broken-01 = { ... }: {
               deployment.host = throw "broken-host-should-not-be-forced";
@@ -245,6 +255,9 @@
             (directHive.meta.name == "direct-inst-pkgs")
             (directHive.meta.builder == "my-builder")
             (directHive.meta.buildLocal == true)
+            (directHive.meta.audit.maxLockAgeDays == 14)
+            (directHive.meta.audit.ignore.firewall-disabled.reason == null)
+            (directHive.meta.audit.ignoreCves."CVE-2024-0001".expires == "2027-01-01")
             (directHive.meta.attic.endpoint == "https://attic.vpn.internal")
             (directHive.meta.attic.publicKey == null)
             (directHive.nodeMeta.app-01.host == "app-01.tail.internal")
@@ -258,6 +271,7 @@
             (directHive.nodeMeta.custom-01.host == "10.99.0.1")
             (directHive.nodeMeta.custom-01.port == 2222)
             (directHive.nodeMeta.custom-01.buildLocal == false)
+            (directHive.nodeMeta.custom-01.audit.ignore == [ "ssh-password-auth" ])
             (builtins.elem "broken-01" (builtins.attrNames directHive.nodeMeta))
 
             (configHostHive.nodeMeta.db-01.host == "primary-db.net.internal")

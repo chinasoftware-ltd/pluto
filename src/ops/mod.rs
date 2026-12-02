@@ -1,5 +1,7 @@
 /// Full evaluation, build, transfer, and activation rollout.
 pub mod apply;
+/// Fleet security posture, drift, and CVE auditing.
+pub mod audit;
 /// Evaluation and closure building without target activation.
 pub mod build;
 /// Strictly read-only change diffing and closure inspection.

@@ -1,5 +1,7 @@
 /// Remote host activation, magic rollback, and locking protocol.
 pub mod activate;
+/// Fleet security posture, drift, SBOM generation, and CVE scanning.
+pub mod audit;
 /// Closure building, binary cache distribution, and build log fetching.
 pub mod build;
 /// Systemd baseline diffing, watchUnits soak, and custom health checks.

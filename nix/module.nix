@@ -112,6 +112,12 @@ in
       type = types.attrsOf checkSubmodule;
       default = { };
     };
+    audit = {
+      ignore = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+      };
+    };
   };
 
   config = mkIf (cfg.attic.substituter != null) {

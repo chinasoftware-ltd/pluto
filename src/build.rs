@@ -903,7 +903,7 @@ fn record_build_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{MagicRollbackConfig, RolloutConfig};
+    use crate::config::{AuditHiveConfig, MagicRollbackConfig, NodeAuditConfig, RolloutConfig};
 
     fn sample_hive(build_local: Option<bool>) -> HiveMeta {
         HiveMeta {
@@ -911,6 +911,7 @@ mod tests {
             builder: None,
             attic: None,
             build_local,
+            audit: AuditHiveConfig::default(),
             rollout: RolloutConfig {
                 concurrency: 4,
                 canary_max_failures: 0,
@@ -940,6 +941,7 @@ mod tests {
             },
             watch_units: Vec::new(),
             checks: BTreeMap::new(),
+            audit: NodeAuditConfig::default(),
         }
     }
 

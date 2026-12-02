@@ -441,6 +441,11 @@ impl NixEvaluator {
         Ok(report)
     }
 
+    /// Evaluates a flake attribute with a Nix `--apply` transform and returns raw JSON stdout.
+    pub async fn eval_apply(&self, attr: &str, apply_expr: &str) -> Result<String, EvalError> {
+        self.run_nix_eval_with_apply(attr, Some(apply_expr)).await
+    }
+
     async fn run_nix_eval(&self, attr: &str) -> Result<String, EvalError> {
         self.run_nix_eval_with_apply(attr, None).await
     }

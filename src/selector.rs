@@ -133,7 +133,7 @@ fn compile_glob(pattern: &str) -> Result<GlobMatcher, SelectorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MagicRollbackConfig;
+    use crate::config::{MagicRollbackConfig, NodeAuditConfig};
 
     fn make_node(wave: i32, tags: &[&str], enable: bool) -> NodeMeta {
         NodeMeta {
@@ -156,6 +156,7 @@ mod tests {
             },
             watch_units: Vec::new(),
             checks: BTreeMap::new(),
+            audit: NodeAuditConfig::default(),
         }
     }
 

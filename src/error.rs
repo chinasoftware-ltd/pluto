@@ -30,6 +30,9 @@ pub enum PlutoError {
     #[snafu(display("{source}"))]
     Activate { source: ActivateError },
 
+    #[snafu(display("{source}"))]
+    Audit { source: AuditError },
+
     #[snafu(display("{count} host(s) failed"))]
     HostFailures { count: usize },
 
@@ -38,6 +41,9 @@ pub enum PlutoError {
 
     #[snafu(display("{count} host(s) have pending changes"))]
     DriftDetected { count: usize },
+
+    #[snafu(display("{count} audit finding(s) exceeded threshold"))]
+    AuditFindings { count: usize },
 
     #[snafu(display(
         "circuit breaker tripped on wave {wave} ({failures} failed, {rolled_back} rolled back)"
@@ -67,10 +73,12 @@ impl PlutoError {
             | Self::Eval { .. }
             | Self::EvalFailures { .. }
             | Self::DriftDetected { .. }
+            | Self::AuditFindings { .. }
             | Self::UnimplementedCommand { .. } => 2,
             Self::Ops { source } => source.exit_code(),
             Self::Build { source } => source.exit_code(),
             Self::Activate { source } => source.exit_code(),
+            Self::Audit { source } => source.exit_code(),
             Self::Event { source } => source.exit_code(),
             Self::Ssh { .. }
             | Self::HostFailures { .. }
@@ -126,6 +134,12 @@ impl From<BuildError> for PlutoError {
 impl From<ActivateError> for PlutoError {
     fn from(source: ActivateError) -> Self {
         Self::Activate { source }
+    }
+}
+
+impl From<AuditError> for PlutoError {
+    fn from(source: AuditError) -> Self {
+        Self::Audit { source }
     }
 }
 
@@ -434,6 +448,66 @@ impl From<SshError> for ActivateError {
     }
 }
 
+/// Errors encountered during security posture and CVE auditing.
+#[derive(Debug, Snafu)]
+#[snafu(module(audit), visibility(pub))]
+pub enum AuditError {
+    #[snafu(display("grype is required for --cve scanning (install grype or add it to PATH)"))]
+    MissingGrype,
+
+    #[snafu(display("failed to spawn '{program}': {source}"))]
+    Spawn {
+        program: String,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("'{program}' failed with exit status {code}: {stderr}"))]
+    CommandFailed {
+        program: String,
+        code: i32,
+        stderr: String,
+    },
+
+    #[snafu(display("failed to parse JSON from {context}: {source}"))]
+    ParseJson {
+        context: String,
+        source: serde_json::Error,
+    },
+
+    #[snafu(display("failed to read {path}: {source}", path = path.display()))]
+    ReadFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("failed to write SBOM {path}: {source}", path = path.display()))]
+    WriteSbom {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display("failed to write audit output: {source}"))]
+    WriteStdout { source: std::io::Error },
+
+    #[snafu(display("invalid expiry date '{raw}' for suppression '{id}' (expected YYYY-MM-DD)"))]
+    InvalidExpiryDate { id: String, raw: String },
+}
+
+impl AuditError {
+    /// Returns the CLI exit code for this audit error.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingGrype | Self::InvalidExpiryDate { .. } => 2,
+            Self::Spawn { .. }
+            | Self::CommandFailed { .. }
+            | Self::ParseJson { .. }
+            | Self::ReadFile { .. }
+            | Self::WriteSbom { .. }
+            | Self::WriteStdout { .. } => 1,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +526,14 @@ mod tests {
         );
         assert_eq!(PlutoError::Aborted.exit_code(), 1);
         assert_eq!(PlutoError::DriftDetected { count: 3 }.exit_code(), 2);
+        assert_eq!(PlutoError::AuditFindings { count: 2 }.exit_code(), 2);
+        assert_eq!(
+            PlutoError::Audit {
+                source: AuditError::MissingGrype
+            }
+            .exit_code(),
+            2
+        );
         assert_eq!(
             PlutoError::Event {
                 source: EventError::RunLogNotFound {

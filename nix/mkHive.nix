@@ -86,6 +86,7 @@ let
           "attic"
           "rollout"
           "buildLocal"
+          "audit"
           "nodeNixpkgs"
           "nodeSpecialArgs"
         ];
@@ -162,11 +163,60 @@ let
     else
       throw "pluto.lib.mkHive: meta.buildLocal must be null or a boolean";
 
+  normalizeIgnoreMap = field: raw:
+    if raw == null then
+      { }
+    else if builtins.isList raw && builtins.all builtins.isString raw then
+      builtins.listToAttrs (map (id: {
+        name = id;
+        value = { reason = null; expires = null; };
+      }) raw)
+    else if builtins.isAttrs raw then
+      builtins.mapAttrs (id: entry:
+        if builtins.isString entry then
+          { reason = entry; expires = null; }
+        else if
+          builtins.isAttrs entry
+          && (!(entry ? reason) || entry.reason == null || builtins.isString entry.reason)
+          && (!(entry ? expires) || entry.expires == null || builtins.isString entry.expires)
+        then
+          {
+            reason = entry.reason or null;
+            expires = entry.expires or null;
+          }
+        else
+          throw "pluto.lib.mkHive: meta.audit.${field}.${id} must be a string or { reason?, expires? }"
+      ) raw
+    else
+      throw "pluto.lib.mkHive: meta.audit.${field} must be a list of strings or an attrset";
+
+  rawAudit = rawMeta.audit or { };
+  validatedAudit =
+    if !builtins.isAttrs rawAudit then
+      throw "pluto.lib.mkHive: meta.audit must be an attribute set"
+    else
+      let
+        maxLock = rawAudit.maxLockAgeDays or 30;
+        maxGen = rawAudit.maxGenerationAgeDays or 30;
+      in
+      if !builtins.isInt maxLock || maxLock < 0 then
+        throw "pluto.lib.mkHive: meta.audit.maxLockAgeDays must be a non-negative integer"
+      else if !builtins.isInt maxGen || maxGen < 0 then
+        throw "pluto.lib.mkHive: meta.audit.maxGenerationAgeDays must be a non-negative integer"
+      else
+        {
+          maxLockAgeDays = maxLock;
+          maxGenerationAgeDays = maxGen;
+          ignore = normalizeIgnoreMap "ignore" (rawAudit.ignore or null);
+          ignoreCves = normalizeIgnoreMap "ignoreCves" (rawAudit.ignoreCves or null);
+        };
+
   hiveMeta = builtins.seq _validateTopLevel {
     name = rawMeta.name or "default";
     builder = validatedBuilder;
     attic = validatedAttic;
     buildLocal = validatedBuildLocal;
+    audit = validatedAudit;
     rollout = {
       concurrency = 16;
       canaryMaxFailures = 0;

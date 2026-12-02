@@ -11,7 +11,9 @@ use pluto::config::UserConfig;
 use pluto::error::PlutoError;
 use pluto::eval::NixEvaluator;
 use pluto::events::{ControlMsg, EventBus, RunRecorder, generate_run_id};
-use pluto::ops::{OpsContext, apply, build, diff, eval as eval_op, exec, locks, replay, rollback, status};
+use pluto::ops::{
+    OpsContext, apply, audit, build, diff, eval as eval_op, exec, locks, replay, rollback, status,
+};
 use pluto::ui::{
     InlineConsumerConfig, TuiConsumerConfig, run_event_consumer, run_inline_consumer,
     run_tui_consumer,
@@ -41,6 +43,7 @@ fn is_already_rendered(err: &PlutoError) -> bool {
             | PlutoError::CircuitBreakerTripped { .. }
             | PlutoError::Aborted
             | PlutoError::DriftDetected { .. }
+            | PlutoError::AuditFindings { .. }
             | PlutoError::Interrupted
             | PlutoError::Activate { .. }
     )
@@ -69,6 +72,7 @@ async fn run(cli: Cli) -> Result<(), PlutoError> {
     let user_cfg = UserConfig::load_default()?;
     let hive_ref = match &cli.command {
         Command::Status(args) if args.all_hives => None,
+        Command::Audit(args) if args.all_hives => None,
         Command::Replay(_) => None,
         _ => Some(user_cfg.resolve_hive(cli.target.hive.as_deref())?),
     };
@@ -77,6 +81,10 @@ async fn run(cli: Cli) -> Result<(), PlutoError> {
         Command::Eval(args) => {
             let flake_ref = &hive_ref.expect("hive resolved").flake_ref;
             eval_op::run_eval(&cli.target, &user_cfg, flake_ref, args).await
+        }
+        Command::Audit(args) => {
+            let flake_ref = hive_ref.map(|h| h.flake_ref);
+            audit::run_audit(&cli.target, &user_cfg, flake_ref.as_deref(), args).await
         }
         Command::Diff(DiffArgs {
             eval_only: true, ..
@@ -168,6 +176,7 @@ async fn run_with_bus(
         };
         match &cli.command {
             Command::Eval(_) => unreachable!("eval runs directly without event bus"),
+            Command::Audit(_) => unreachable!("audit runs directly without event bus"),
             Command::Diff(args) => diff::run_diff(&ctx, flake_ref, args).await,
             Command::Build(args) => build::run_build(&ctx, flake_ref, args).await,
             Command::Status(args) => status::run_status(&ctx, flake_ref, args).await,

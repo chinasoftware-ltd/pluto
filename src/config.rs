@@ -264,7 +264,45 @@ pub struct HiveMeta {
     pub attic: Option<AtticConfig>,
     #[serde(default)]
     pub build_local: Option<bool>,
+    #[serde(default)]
+    pub audit: AuditHiveConfig,
     pub rollout: RolloutConfig,
+}
+
+/// Hive-level security audit thresholds and suppressions from `meta.audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuditHiveConfig {
+    pub max_lock_age_days: u64,
+    pub max_generation_age_days: u64,
+    pub ignore: BTreeMap<String, AuditIgnoreEntry>,
+    pub ignore_cves: BTreeMap<String, AuditIgnoreEntry>,
+}
+
+impl Default for AuditHiveConfig {
+    fn default() -> Self {
+        Self {
+            max_lock_age_days: 30,
+            max_generation_age_days: 30,
+            ignore: BTreeMap::new(),
+            ignore_cves: BTreeMap::new(),
+        }
+    }
+}
+
+/// Suppression entry with an optional reason and `YYYY-MM-DD` expiry date.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuditIgnoreEntry {
+    pub reason: Option<String>,
+    pub expires: Option<String>,
+}
+
+/// Per-host audit suppression settings from `deployment.audit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NodeAuditConfig {
+    pub ignore: Vec<String>,
 }
 
 /// Detailed builder target with optional jump host and SSH flags.
@@ -385,6 +423,8 @@ pub struct NodeMeta {
     pub watch_units: Vec<String>,
     #[serde(default)]
     pub checks: BTreeMap<String, CheckConfig>,
+    #[serde(default)]
+    pub audit: NodeAuditConfig,
 }
 
 fn default_true() -> bool {

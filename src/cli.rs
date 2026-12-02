@@ -1,6 +1,9 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::audit::Severity;
 
 /// Top-level CLI arguments for Pluto.
 #[derive(Debug, Clone, Parser)]
@@ -113,6 +116,8 @@ pub enum Command {
     Exec(ExecArgs),
     /// Check fleet health, generations, and locks.
     Status(StatusArgs),
+    /// Audit fleet security posture, drift, and package CVEs.
+    Audit(AuditArgs),
     /// Inspect or clear host deployment locks.
     Locks(LocksArgs),
     /// Replay a saved run log.
@@ -222,6 +227,37 @@ pub struct StatusArgs {
 
     #[arg(long)]
     pub all_hives: bool,
+}
+
+/// Arguments for `pluto audit`.
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    #[arg(long)]
+    pub live: bool,
+
+    #[arg(long)]
+    pub cve: bool,
+
+    #[arg(long)]
+    pub only_fixed: bool,
+
+    #[arg(long)]
+    pub all_hives: bool,
+
+    #[arg(long, value_name = "DAYS")]
+    pub max_lock_age: Option<u64>,
+
+    #[arg(long, value_name = "DAYS")]
+    pub max_generation_age: Option<u64>,
+
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub min_severity: Option<Severity>,
+
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub fail_on: Option<Severity>,
+
+    #[arg(long, value_name = "PATH")]
+    pub export_sbom: Option<PathBuf>,
 }
 
 /// Arguments for `pluto locks`.
@@ -409,6 +445,40 @@ mod tests {
                 all_hives: true
             })
         ));
+
+        let au = Cli::try_parse_from([
+            "pluto",
+            "audit",
+            "--live",
+            "--cve",
+            "--only-fixed",
+            "--all-hives",
+            "--max-lock-age",
+            "14",
+            "--max-generation-age",
+            "21",
+            "--min-severity",
+            "medium",
+            "--fail-on",
+            "high",
+            "--export-sbom",
+            "/tmp/fleet.cdx.json",
+        ])
+        .unwrap();
+        match au.command {
+            Command::Audit(args) => {
+                assert!(args.live);
+                assert!(args.cve);
+                assert!(args.only_fixed);
+                assert!(args.all_hives);
+                assert_eq!(args.max_lock_age, Some(14));
+                assert_eq!(args.max_generation_age, Some(21));
+                assert_eq!(args.min_severity, Some(Severity::Medium));
+                assert_eq!(args.fail_on, Some(Severity::High));
+                assert_eq!(args.export_sbom, Some(PathBuf::from("/tmp/fleet.cdx.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let lk = Cli::try_parse_from(["pluto", "locks", "--stale-after", "1h", "unlock", "--force"])
             .unwrap();
