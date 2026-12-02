@@ -99,6 +99,8 @@ pub enum UiMode {
 /// Subcommands supported by Pluto.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Evaluate host systems or a specific NixOS option per host.
+    Eval(EvalArgs),
     /// Inspect planned changes without mutating targets.
     Diff(DiffArgs),
     /// Evaluate and build closures without activating targets.
@@ -115,6 +117,13 @@ pub enum Command {
     Locks(LocksArgs),
     /// Replay a saved run log.
     Replay(ReplayArgs),
+}
+
+/// Arguments for `pluto eval`.
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Optional NixOS option path to evaluate per host (e.g. networking.hostName).
+    pub option: Option<String>,
 }
 
 /// Arguments for `pluto diff`.
@@ -255,6 +264,27 @@ pub enum ReplaySpeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_eval_with_and_without_option_path() {
+        let sys = Cli::try_parse_from(["pluto", "eval", "--on", "nuc-01"]).unwrap();
+        assert_eq!(sys.target.on, vec!["nuc-01"]);
+        assert!(matches!(sys.command, Command::Eval(EvalArgs { option: None })));
+
+        let opt = Cli::try_parse_from([
+            "pluto",
+            "eval",
+            "networking.hostName",
+            "--output",
+            "json",
+        ])
+        .unwrap();
+        assert_eq!(opt.target.output, Some(OutputMode::Json));
+        match opt.command {
+            Command::Eval(args) => assert_eq!(args.option.as_deref(), Some("networking.hostName")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_diff_and_build_with_selectors_and_hive() {

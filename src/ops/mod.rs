@@ -4,6 +4,8 @@ pub mod apply;
 pub mod build;
 /// Strictly read-only change diffing and closure inspection.
 pub mod diff;
+/// Host system and per-host NixOS option evaluation.
+pub mod eval;
 /// Ad-hoc parallel command execution across hosts.
 pub mod exec;
 /// Remote host lock inspection and clearing.

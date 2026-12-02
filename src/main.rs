@@ -11,7 +11,7 @@ use pluto::config::UserConfig;
 use pluto::error::PlutoError;
 use pluto::eval::NixEvaluator;
 use pluto::events::{ControlMsg, EventBus, RunRecorder, generate_run_id};
-use pluto::ops::{OpsContext, apply, build, diff, exec, locks, replay, rollback, status};
+use pluto::ops::{OpsContext, apply, build, diff, eval as eval_op, exec, locks, replay, rollback, status};
 use pluto::ui::{
     InlineConsumerConfig, TuiConsumerConfig, run_event_consumer, run_inline_consumer,
     run_tui_consumer,
@@ -74,6 +74,10 @@ async fn run(cli: Cli) -> Result<(), PlutoError> {
     };
 
     match &cli.command {
+        Command::Eval(args) => {
+            let flake_ref = &hive_ref.expect("hive resolved").flake_ref;
+            eval_op::run_eval(&cli.target, &user_cfg, flake_ref, args).await
+        }
         Command::Diff(DiffArgs {
             eval_only: true, ..
         }) => {
@@ -163,6 +167,7 @@ async fn run_with_bus(
             shutdown: Arc::clone(&shutdown),
         };
         match &cli.command {
+            Command::Eval(_) => unreachable!("eval runs directly without event bus"),
             Command::Diff(args) => diff::run_diff(&ctx, flake_ref, args).await,
             Command::Build(args) => build::run_build(&ctx, flake_ref, args).await,
             Command::Status(args) => status::run_status(&ctx, flake_ref, args).await,

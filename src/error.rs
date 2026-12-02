@@ -210,6 +210,9 @@ pub enum EvalError {
     #[snafu(display("invalid eval job line: missing host name"))]
     MissingHostName,
 
+    #[snafu(display("invalid option path '{path}': {detail}"))]
+    InvalidOptionPath { path: String, detail: String },
+
     #[snafu(display("failed to serialize JSON output: {source}"))]
     SerializeJson { source: serde_json::Error },
 }

@@ -43,6 +43,21 @@ pub enum ParsedJob {
     Err { host: String, error: String },
 }
 
+/// Result of evaluating a NixOS option path on one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionEvalResult {
+    Value(serde_json::Value),
+    Missing { attr: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOptionResult {
+    ok: bool,
+    #[serde(default)]
+    value: serde_json::Value,
+    missing: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawEvalLine {
@@ -68,6 +83,137 @@ pub fn build_select_expr(hosts: &[String]) -> Result<String, EvalError> {
     Ok(format!(
         "jobs: builtins.intersectAttrs {{ {} }} jobs",
         entries.join(" ")
+    ))
+}
+
+/// Parses a dotted NixOS option path with optional double-quoted attribute segments.
+pub fn parse_option_path(raw: &str) -> Result<Vec<String>, EvalError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EvalError::InvalidOptionPath {
+            path: raw.to_string(),
+            detail: "path cannot be empty".to_string(),
+        });
+    }
+
+    let mut segments = Vec::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        let seg = if ch == '"' {
+            parse_quoted_segment(&mut chars, raw)?
+        } else {
+            parse_bare_segment(&mut chars, raw)?
+        };
+        if seg.is_empty() {
+            return Err(EvalError::InvalidOptionPath {
+                path: raw.to_string(),
+                detail: "empty attribute segment".to_string(),
+            });
+        }
+        segments.push(seg);
+
+        match chars.next() {
+            None => break,
+            Some('.') if chars.peek().is_some() => continue,
+            Some('.') => {
+                return Err(EvalError::InvalidOptionPath {
+                    path: raw.to_string(),
+                    detail: "trailing dot".to_string(),
+                });
+            }
+            Some(other) => {
+                return Err(EvalError::InvalidOptionPath {
+                    path: raw.to_string(),
+                    detail: format!("unexpected character '{other}'"),
+                });
+            }
+        }
+    }
+
+    if segments.len() > 1 && segments[0] == "config" {
+        segments.remove(0);
+    }
+
+    Ok(segments)
+}
+
+fn parse_quoted_segment(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    raw: &str,
+) -> Result<String, EvalError> {
+    chars.next();
+    let mut seg = String::new();
+    let mut escaped = false;
+    for ch in chars.by_ref() {
+        if escaped {
+            seg.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Ok(seg);
+        } else {
+            seg.push(ch);
+        }
+    }
+    Err(EvalError::InvalidOptionPath {
+        path: raw.to_string(),
+        detail: "unterminated quote".to_string(),
+    })
+}
+
+fn parse_bare_segment(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    raw: &str,
+) -> Result<String, EvalError> {
+    let mut seg = String::new();
+    while let Some(&ch) = chars.peek() {
+        if ch == '.' {
+            break;
+        }
+        if ch == '"' || ch.is_whitespace() {
+            return Err(EvalError::InvalidOptionPath {
+                path: raw.to_string(),
+                detail: format!("unexpected character '{ch}' in unquoted segment"),
+            });
+        }
+        seg.push(ch);
+        chars.next();
+    }
+    Ok(seg)
+}
+
+/// Builds a `--apply` Nix expression evaluating `path` under `cfg.config` for `hosts`.
+pub fn build_option_eval_expr(hosts: &[String], path: &[String]) -> Result<String, EvalError> {
+    let mut host_entries = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let quoted = serde_json::to_string(host).map_err(|source| EvalError::ParseJson {
+            context: "host name serialization".to_string(),
+            source,
+        })?;
+        host_entries.push(format!("{quoted} = null;"));
+    }
+
+    let mut path_entries = Vec::with_capacity(path.len());
+    for segment in path {
+        let quoted = serde_json::to_string(segment).map_err(|source| EvalError::ParseJson {
+            context: "option path serialization".to_string(),
+            source,
+        })?;
+        path_entries.push(quoted);
+    }
+
+    Ok(format!(
+        "cfgs: let selected = builtins.intersectAttrs {{ {} }} cfgs; \
+         path = [ {} ]; \
+         lookup = p: v: \
+           if p == [ ] then {{ ok = true; value = v; }} \
+           else if builtins.isAttrs v && builtins.hasAttr (builtins.head p) v then \
+             lookup (builtins.tail p) (builtins.getAttr (builtins.head p) v) \
+           else {{ ok = false; missing = builtins.head p; }}; \
+         in builtins.mapAttrs (_: cfg: lookup path cfg.config) selected",
+        host_entries.join(" "),
+        path_entries.join(" ")
     ))
 }
 
@@ -185,6 +331,43 @@ impl NixEvaluator {
             .await?;
         let meta = serde_json::from_str(&stdout).context(ParseJsonSnafu { context: attr })?;
         Ok((total, meta))
+    }
+
+    /// Evaluates a single NixOS option path on `hosts` under `.#deployHive.nixosConfigurations`.
+    pub async fn evaluate_option(
+        &self,
+        flake_ref: &str,
+        hosts: &[String],
+        option: &str,
+    ) -> Result<BTreeMap<String, OptionEvalResult>, EvalError> {
+        let path = parse_option_path(option)?;
+        if hosts.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let attr = format!("{flake_ref}#deployHive.nixosConfigurations");
+        let apply_expr = build_option_eval_expr(hosts, &path)?;
+        let stdout = self
+            .run_nix_eval_with_apply(&attr, Some(&apply_expr))
+            .await?;
+        let raw: BTreeMap<String, RawOptionResult> =
+            serde_json::from_str(&stdout).context(ParseJsonSnafu {
+                context: format!("{attr} ({option})"),
+            })?;
+
+        Ok(raw
+            .into_iter()
+            .map(|(host, res)| {
+                let mapped = if res.ok {
+                    OptionEvalResult::Value(res.value)
+                } else {
+                    OptionEvalResult::Missing {
+                        attr: res.missing.unwrap_or_default(),
+                    }
+                };
+                (host, mapped)
+            })
+            .collect())
     }
 
     /// Evaluates selected host system derivations in a single `nix-eval-jobs` pass.
@@ -413,5 +596,43 @@ mod tests {
             expr,
             r#"jobs: builtins.intersectAttrs { "nuc-01" = null; "raspi-01" = null; } jobs"#
         );
+    }
+
+    #[test]
+    fn parses_option_paths_with_quotes_and_optional_config_prefix() {
+        assert_eq!(
+            parse_option_path("networking.hostName").unwrap(),
+            vec!["networking", "hostName"]
+        );
+        assert_eq!(
+            parse_option_path("config.networking.hostName").unwrap(),
+            vec!["networking", "hostName"]
+        );
+        assert_eq!(
+            parse_option_path(r#"services.nginx.virtualHosts."example.com".forceSSL"#).unwrap(),
+            vec!["services", "nginx", "virtualHosts", "example.com", "forceSSL"]
+        );
+        assert_eq!(
+            parse_option_path(r#"environment.etc."nix/nix.conf".text"#).unwrap(),
+            vec!["environment", "etc", "nix/nix.conf", "text"]
+        );
+
+        assert!(parse_option_path("").is_err());
+        assert!(parse_option_path(".networking").is_err());
+        assert!(parse_option_path("networking.").is_err());
+        assert!(parse_option_path("networking..hostName").is_err());
+        assert!(parse_option_path(r#"services."unterminated"#).is_err());
+    }
+
+    #[test]
+    fn builds_safe_option_eval_expression() {
+        let expr = build_option_eval_expr(
+            &["nuc-01".to_string()],
+            &["networking".to_string(), "hostName".to_string()],
+        )
+        .unwrap();
+        assert!(expr.contains(r#"builtins.intersectAttrs { "nuc-01" = null; } cfgs"#));
+        assert!(expr.contains(r#"path = [ "networking" "hostName" ]"#));
+        assert!(expr.contains("lookup path cfg.config"));
     }
 }
