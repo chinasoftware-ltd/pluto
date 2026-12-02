@@ -291,7 +291,7 @@ fn format_host_line(host: &HostView, ctx: &InlineLineCtx) -> String {
             HostPhase::BuildingOnTarget => (spin, "building on target", "36"),
             HostPhase::Built if is_build => ("✓", "success", "32"),
             HostPhase::Built => (spin, "built", "36"),
-            HostPhase::Pulling => (spin, "pulling", "36"),
+            HostPhase::Pulling => (spin, "copying", "36"),
             HostPhase::Activating => (spin, "activating", "33"),
             HostPhase::Soaking => (spin, "soaking", "35"),
             HostPhase::Checking => (spin, "checking", "35"),
@@ -305,22 +305,127 @@ fn format_host_line(host: &HostView, ctx: &InlineLineCtx) -> String {
         }
     };
 
-    let detail = host
-        .detail
-        .as_deref()
-        .filter(|d| !d.is_empty() && !d.starts_with("/nix/store/"))
-        .map(|d| format!("  {}", colorize(d, "90", ctx.no_color)))
-        .unwrap_or_default();
+    let activity = latest_phase_activity(host, ctx.mode);
+    let padded_host = format!("{:<width$}", host.name, width = ctx.name_w);
+    let host_label = colorize(&padded_host, "1", ctx.no_color);
 
-    let padded = format!("{:<width$}", host.name, width = ctx.name_w);
-    let host_label = colorize(&padded, "1", ctx.no_color);
-    format!(
-        "  {} {}  {}{}",
-        colorize(icon, color, ctx.no_color),
-        host_label,
-        colorize(phase_label, color, ctx.no_color),
-        detail
-    )
+    if let Some(note) = activity {
+        let padded_phase = format!("{phase_label:<10}");
+        format!(
+            "  {} {}  {}  {}",
+            colorize(icon, color, ctx.no_color),
+            host_label,
+            colorize(&padded_phase, color, ctx.no_color),
+            colorize(&note, "90", ctx.no_color),
+        )
+    } else {
+        format!(
+            "  {} {}  {}",
+            colorize(icon, color, ctx.no_color),
+            host_label,
+            colorize(phase_label, color, ctx.no_color),
+        )
+    }
+}
+
+fn latest_phase_activity(host: &HostView, mode: Option<DeployMode>) -> Option<String> {
+    if is_active_phase(mode, host.phase) {
+        for entry in host.logs.iter().rev() {
+            if entry.ts < host.last_transition {
+                break;
+            }
+            if let Some(compact) = compact_live_log_line(&entry.line) {
+                return Some(compact);
+            }
+        }
+    }
+
+    host.detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.starts_with("/nix/store/"))
+        .map(ToOwned::to_owned)
+}
+
+/// Condenses a raw Nix/systemd log line into a readable single-line activity preview.
+pub fn compact_live_log_line(raw: &str) -> Option<String> {
+    let segment = raw
+        .rsplit('\r')
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(raw);
+    let cleaned = strip_ansi(segment);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || is_noisy_wrapper_line(trimmed) {
+        return None;
+    }
+    let shortened = strip_store_hashes(trimmed);
+    let normalized = simplify_nix_copy_line(&shortened);
+    let final_str = normalized.trim();
+    (!final_str.is_empty()).then(|| final_str.to_string())
+}
+
+fn is_noisy_wrapper_line(trimmed: &str) -> bool {
+    // Skip bare store-path listings and transient systemd-run accounting lines.
+    if trimmed.starts_with("/nix/store/") && !trimmed.contains(' ') {
+        return true;
+    }
+    trimmed.starts_with("Running as unit: pluto-")
+        || trimmed.starts_with("Finished with result:")
+        || trimmed.starts_with("Main processes terminated")
+        || trimmed.starts_with("Service runtime:")
+        || trimmed.starts_with("CPU time consumed:")
+        || trimmed.starts_with("Memory peak:")
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for esc in chars.by_ref() {
+                if esc == 'm' || esc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_store_hashes(text: &str) -> String {
+    const PREFIX: &str = "/nix/store/";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + PREFIX.len()..];
+        if after.len() > 33
+            && after.as_bytes()[32] == b'-'
+            && after.as_bytes()[..32]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            rest = &after[33..];
+        } else {
+            out.push_str(PREFIX);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn simplify_nix_copy_line(line: &str) -> String {
+    let line = line
+        .strip_prefix("copying path ")
+        .map(|rest| format!("copying {rest}"))
+        .unwrap_or_else(|| line.to_string());
+    if let Some(idx) = line.find(" to 'ssh-ng://").or_else(|| line.find(" to 'ssh://")) {
+        return line[..idx].to_string();
+    }
+    line
 }
 
 fn permanent_event_line(state: &AppState, env: &EventEnvelope, no_color: bool) -> Option<String> {
@@ -557,5 +662,115 @@ mod tests {
             .chars()
             .count();
         assert_eq!(eval_col, ok_col);
+    }
+
+    #[test]
+    fn compacts_nix_and_systemd_log_lines_for_live_inline_activity() {
+        assert_eq!(
+            compact_live_log_line(
+                "building '/nix/store/8g6m6b5n3zvbx0p0dn0hqyg55mba0vwx-openssl-3.5.10.drv'..."
+            )
+            .as_deref(),
+            Some("building 'openssl-3.5.10.drv'...")
+        );
+        assert_eq!(
+            compact_live_log_line(
+                "copying path '/nix/store/8g6m6b5n3zvbx0p0dn0hqyg55mba0vwx-linux-6.18.65-modules' to 'ssh-ng://root@10.100.0.241'..."
+            )
+            .as_deref(),
+            Some("copying 'linux-6.18.65-modules'")
+        );
+        assert_eq!(
+            compact_live_log_line(
+                "  /nix/store/8g6m6b5n3zvbx0p0dn0hqyg55mba0vwx-openssl-3.5.10.drv"
+            ),
+            None
+        );
+        assert_eq!(
+            compact_live_log_line("Running as unit: pluto-activate-r1-web-01.service"),
+            None
+        );
+        assert_eq!(compact_live_log_line("Service runtime: 2.410s"), None);
+        assert_eq!(
+            compact_live_log_line("\x1b[32mrestarting the following units: nginx.service\x1b[0m")
+                .as_deref(),
+            Some("restarting the following units: nginx.service")
+        );
+    }
+
+    #[test]
+    fn shows_current_phase_live_log_and_clears_stale_logs_on_transition() {
+        let t0 = Utc::now();
+        let t1 = t0 + chrono::Duration::seconds(1);
+        let t2 = t0 + chrono::Duration::seconds(2);
+        let t3 = t0 + chrono::Duration::seconds(3);
+
+        let mut state = AppState::default();
+        state.apply(&EventEnvelope {
+            ts: t0,
+            event: PlutoEvent::RunStarted {
+                run_id: "r3".into(),
+                hive: "prod".into(),
+                git_rev: "abc".into(),
+                mode: DeployMode::Apply,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: t0,
+            event: PlutoEvent::HostDiscovered {
+                host: "web-01".into(),
+                wave: 1,
+                arch: "x86_64-linux".into(),
+                build_on_target: false,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: t0,
+            event: PlutoEvent::HostPhase {
+                host: "web-01".into(),
+                phase: HostPhase::Building,
+                detail: None,
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: t1,
+            event: PlutoEvent::HostLog {
+                host: "web-01".into(),
+                stream: LogStream::Stderr,
+                line: "building '/nix/store/8g6m6b5n3zvbx0p0dn0hqyg55mba0vwx-nginx-1.30.drv'..."
+                    .into(),
+            },
+        });
+        let building_lines = build_inline_lines(&state, 0, Duration::from_secs(2), 100, 24, true);
+        assert!(building_lines
+            .iter()
+            .any(|l| l.contains("building") && l.contains("building 'nginx-1.30.drv'...")));
+
+        state.apply(&EventEnvelope {
+            ts: t2,
+            event: PlutoEvent::HostPhase {
+                host: "web-01".into(),
+                phase: HostPhase::Pulling,
+                detail: Some("checking target store".into()),
+            },
+        });
+        let copy_start = build_inline_lines(&state, 1, Duration::from_secs(3), 100, 24, true);
+        assert!(copy_start
+            .iter()
+            .any(|l| l.contains("copying") && l.contains("checking target store")));
+        assert!(!copy_start.iter().any(|l| l.contains("nginx-1.30.drv")));
+
+        state.apply(&EventEnvelope {
+            ts: t3,
+            event: PlutoEvent::HostLog {
+                host: "web-01".into(),
+                stream: LogStream::Stderr,
+                line: "copying path '/nix/store/8g6m6b5n3zvbx0p0dn0hqyg55mba0vwx-nginx-1.30' to 'ssh-ng://root@10.0.0.1'...".into(),
+            },
+        });
+        let copying_lines = build_inline_lines(&state, 2, Duration::from_secs(4), 100, 24, true);
+        assert!(copying_lines
+            .iter()
+            .any(|l| l.contains("copying") && l.contains("copying 'nginx-1.30'")));
     }
 }

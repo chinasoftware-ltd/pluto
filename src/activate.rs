@@ -428,12 +428,17 @@ async fn activate_with_watchdog(
     events: &EventSender,
 ) -> Result<ActivateOutcome, ActivateError> {
     let tx_id = sanitize_tx_id(&format!("{}-{}", req.run_id, req.host_name));
+    events.emit(PlutoEvent::HostPhase {
+        host: req.host_name.clone(),
+        phase: HostPhase::Activating,
+        detail: Some("arming rollback watchdog".to_string()),
+    });
     arm_watchdog_and_lock(ssh, req, &preflight.current_system, &tx_id, events).await?;
 
     events.emit(PlutoEvent::HostPhase {
         host: req.host_name.clone(),
         phase: HostPhase::Activating,
-        detail: Some("switch-to-configuration test".to_string()),
+        detail: Some("switching configuration".to_string()),
     });
 
     let act_timeout = compute_activate_timeout(req.rollback_cfg.confirm_timeout_secs);
@@ -448,7 +453,7 @@ async fn activate_with_watchdog(
     events.emit(PlutoEvent::HostPhase {
         host: req.host_name.clone(),
         phase: HostPhase::Finalizing,
-        detail: Some("committing generation".to_string()),
+        detail: Some("committing boot generation".to_string()),
     });
 
     commit_activation(ssh, req, preflight, &tx_id, events).await
@@ -668,6 +673,11 @@ async fn verify_post_activation(
     baseline: &SystemdBaseline,
     events: &EventSender,
 ) -> Result<(), String> {
+    events.emit(PlutoEvent::HostPhase {
+        host: req.host_name.clone(),
+        phase: HostPhase::Checking,
+        detail: Some("verifying fresh ssh".to_string()),
+    });
     let started = Instant::now();
     let fresh_res = ssh
         .run(
@@ -714,7 +724,7 @@ async fn verify_post_activation(
     events.emit(PlutoEvent::HostPhase {
         host: req.host_name.clone(),
         phase: HostPhase::Checking,
-        detail: None,
+        detail: Some("checking systemd units".to_string()),
     });
 
     let sys_outcomes =
@@ -726,6 +736,11 @@ async fn verify_post_activation(
     }
 
     if !req.checks.is_empty() {
+        events.emit(PlutoEvent::HostPhase {
+            host: req.host_name.clone(),
+            phase: HostPhase::Checking,
+            detail: Some("running health checks".to_string()),
+        });
         let custom_outcomes = run_custom_checks(ssh, &req.target, &req.checks, events).await;
         if let Some(failed) = first_failed_check(&custom_outcomes) {
             return Err(failed);

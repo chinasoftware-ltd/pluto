@@ -72,36 +72,24 @@ pub async fn run_apply(
     let selected_names: Vec<String> = selected.iter().map(|(n, _)| (*n).to_string()).collect();
     let eval_report = ctx
         .evaluator
-        .evaluate_jobs(&EvalOptions {
-            flake_ref: flake_ref.to_string(),
-            workers: ctx.user_config.eval.workers,
-            max_memory_mb: ctx.user_config.eval.max_memory_mb,
-            selected_hosts: selected_names,
-        })
+        .evaluate_jobs_streaming(
+            &EvalOptions {
+                flake_ref: flake_ref.to_string(),
+                workers: ctx.user_config.eval.workers,
+                max_memory_mb: ctx.user_config.eval.max_memory_mb,
+                selected_hosts: selected_names,
+            },
+            &ctx.events,
+        )
         .await?;
 
     if !eval_report.errors.is_empty() {
-        for (host, err) in &eval_report.errors {
-            ctx.events.emit(PlutoEvent::HostPhase {
-                host: host.clone(),
-                phase: HostPhase::Failed,
-                detail: Some(err.clone()),
-            });
-        }
         ctx.events.emit(PlutoEvent::RunFinished {
             exit_code: 2,
             duration_ms: started.elapsed().as_millis() as u64,
         });
         return Err(PlutoError::EvalFailures {
             count: eval_report.errors.len(),
-        });
-    }
-
-    for (name, job) in &eval_report.jobs {
-        ctx.events.emit(PlutoEvent::HostPhase {
-            host: name.clone(),
-            phase: HostPhase::Evaluated,
-            detail: Some(job.out_path.clone()),
         });
     }
 
@@ -224,6 +212,11 @@ async fn filter_unchanged_hosts(
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut tasks = JoinSet::new();
     for (name, job) in jobs {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: name.clone(),
+            phase: HostPhase::Evaluated,
+            detail: Some("checking target system".to_string()),
+        });
         let meta = node_lookup[name.as_str()];
         let target = SshTarget::from_node(name, meta);
         let ssh = Arc::clone(ssh);

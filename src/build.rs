@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use snafu::ResultExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -129,7 +130,7 @@ pub async fn transfer_closure(
             events.emit(PlutoEvent::HostPhase {
                 host: item.host.clone(),
                 phase: HostPhase::Pulling,
-                detail: Some("pulling from attic".to_string()),
+                detail: Some("from attic".to_string()),
             });
             let trusted_flag = attic
                 .public_key
@@ -147,7 +148,7 @@ pub async fn transfer_closure(
             let opts = SshExecOpts {
                 mode: SshMode::Multiplexed,
                 timeout: Some(Duration::from_secs(600)),
-                stream_logs: false,
+                stream_logs: true,
                 privileged: true,
             };
             let out = ssh.run_privileged(&item.target, &cmd, opts).await?;
@@ -165,17 +166,20 @@ pub async fn transfer_closure(
             events.emit(PlutoEvent::HostPhase {
                 host: item.host.clone(),
                 phase: HostPhase::Pulling,
-                detail: Some("copying closure over ssh".to_string()),
+                detail: Some("checking target store".to_string()),
             });
             let ssh_opts = item.target.nix_ssh_opts(Some(ssh.control_dir()));
             let args = vec![
                 "copy".to_string(),
+                "-v".to_string(),
                 "--no-check-sigs".to_string(),
                 "--to".to_string(),
                 item.target.ssh_ng_uri(),
                 item.out_path.clone(),
             ];
-            run_local_nix("nix", &args, Some(&ssh_opts), &item.host).await
+            let hosts = std::slice::from_ref(&item.host);
+            let stream_ctx = LocalStreamCtx { events, hosts };
+            run_local_nix_streaming("nix", &args, Some(&ssh_opts), &item.host, &stream_ctx).await
         }
     }
 }
@@ -313,11 +317,12 @@ async fn run_single_builder_batch(
         }
     };
 
+    let batch_hosts: Vec<String> = batch.iter().map(|i| i.host.clone()).collect();
     for item in batch {
         ctx.events.emit(PlutoEvent::HostPhase {
             host: item.host.clone(),
             phase: HostPhase::Building,
-            detail: None,
+            detail: Some("connecting to builder".to_string()),
         });
     }
 
@@ -341,9 +346,18 @@ async fn run_single_builder_batch(
         return;
     }
 
+    for item in batch {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: item.host.clone(),
+            phase: HostPhase::Building,
+            detail: Some("sending derivations to builder".to_string()),
+        });
+    }
+
     let drvs: Vec<String> = dedup_strings(batch.iter().map(|i| i.drv_path.as_str()));
     let mut copy_args = vec![
         "copy".to_string(),
+        "-v".to_string(),
         "--derivation".to_string(),
         "--no-check-sigs".to_string(),
         "--to".to_string(),
@@ -351,21 +365,39 @@ async fn run_single_builder_batch(
     ];
     copy_args.extend(drvs.iter().cloned());
     let ssh_opts = builder_target.nix_ssh_opts(Some(ctx.ssh.control_dir()));
-    if let Err(err) = run_local_nix("nix", &copy_args, Some(&ssh_opts), "builder drv copy").await {
+    let stream_ctx = LocalStreamCtx {
+        events: ctx.events,
+        hosts: &batch_hosts,
+    };
+    if let Err(err) =
+        run_local_nix_streaming("nix", &copy_args, Some(&ssh_opts), "builder drv copy", &stream_ctx)
+            .await
+    {
         for item in batch {
             record_build_failure(ctx.events, outcome, &item.host, err.to_string());
         }
         return;
     }
 
+    for item in batch {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: item.host.clone(),
+            phase: HostPhase::Building,
+            detail: Some("building on builder".to_string()),
+        });
+    }
+
     let realise_cmd = build_realise_cmd(&drvs, ctx.run_id, ctx.fail_fast);
     let opts = SshExecOpts {
         mode: SshMode::Multiplexed,
         timeout: None,
-        stream_logs: false,
+        stream_logs: true,
         privileged: false,
     };
-    let realise_out = ctx.ssh.run(&builder_target, &realise_cmd, opts).await;
+    let realise_out = ctx
+        .ssh
+        .run_broadcast(&builder_target, &realise_cmd, opts, &batch_hosts)
+        .await;
 
     let built_outs = verify_remote_out_paths(&ctx.ssh, &builder_target, batch).await;
     let gc_cleanup = format!("rm -f /tmp/pluto-gcroot-{}-*", shell_quote(ctx.run_id));
@@ -410,6 +442,14 @@ async fn run_single_builder_batch(
         return;
     }
 
+    let push_hosts: Vec<String> = to_push.iter().map(|i| i.host.clone()).collect();
+    for item in &to_push {
+        ctx.events.emit(PlutoEvent::HostPhase {
+            host: item.host.clone(),
+            phase: HostPhase::Building,
+            detail: Some("pushing to attic".to_string()),
+        });
+    }
     let push_outs: Vec<String> = dedup_strings(to_push.iter().map(|i| i.out_path.as_str()));
     let push_args: Vec<String> = push_outs.iter().map(|p| shell_quote(p)).collect();
     let push_cmd = format!(
@@ -417,7 +457,11 @@ async fn run_single_builder_batch(
         shell_quote(cache_name),
         push_args.join(" ")
     );
-    match ctx.ssh.run(&builder_target, &push_cmd, opts).await {
+    match ctx
+        .ssh
+        .run_broadcast(&builder_target, &push_cmd, opts, &push_hosts)
+        .await
+    {
         Ok(out) if out.exit_code == 0 => {
             for item in to_push {
                 ctx.events.emit(PlutoEvent::HostPhase {
@@ -495,7 +539,7 @@ async fn build_single_on_target(
     events.emit(PlutoEvent::HostPhase {
         host: item.host.clone(),
         phase: HostPhase::BuildingOnTarget,
-        detail: Some("copying derivation".to_string()),
+        detail: Some("sending derivation".to_string()),
     });
 
     let _ = ssh
@@ -515,20 +559,23 @@ async fn build_single_on_target(
     let ssh_opts = item.target.nix_ssh_opts(Some(ssh.control_dir()));
     let copy_args = vec![
         "copy".to_string(),
+        "-v".to_string(),
         "--derivation".to_string(),
         "--no-check-sigs".to_string(),
         "--to".to_string(),
         item.target.ssh_ng_uri(),
         item.drv_path.clone(),
     ];
-    run_local_nix("nix", &copy_args, Some(&ssh_opts), &item.host)
+    let hosts = std::slice::from_ref(&item.host);
+    let stream_ctx = LocalStreamCtx { events, hosts };
+    run_local_nix_streaming("nix", &copy_args, Some(&ssh_opts), &item.host, &stream_ctx)
         .await
         .map_err(|e| e.to_string())?;
 
     events.emit(PlutoEvent::HostPhase {
         host: item.host.clone(),
         phase: HostPhase::BuildingOnTarget,
-        detail: Some("realizing on host".to_string()),
+        detail: Some("building on host".to_string()),
     });
 
     let realise_cmd = build_realise_cmd(std::slice::from_ref(&item.drv_path), run_id, true);
@@ -539,7 +586,7 @@ async fn build_single_on_target(
             SshExecOpts {
                 mode: SshMode::Multiplexed,
                 timeout: None,
-                stream_logs: false,
+                stream_logs: true,
                 privileged: false,
             },
         )
@@ -660,27 +707,26 @@ async fn realise_single_local(
         "--indirect".to_string(),
         drv_path.to_string(),
     ];
-    let output = exec_local("nix-store", &args, None)
+    let group_hosts: Vec<String> = group.iter().map(|i| i.host.clone()).collect();
+    let stream_ctx = LocalStreamCtx {
+        events,
+        hosts: &group_hosts,
+    };
+    let output = exec_local_streaming("nix-store", &args, None, &stream_ctx)
         .await
         .map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(gc_root);
 
     let all_exist = group.iter().all(|item| Path::new(&item.out_path).exists());
-    if output.status.success() && all_exist {
+    if output.exit_code == 0 && all_exist {
         return Ok(());
     }
 
-    let raw = enrich_nix_stderr(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    let raw = enrich_nix_stderr(output.stderr.trim().to_string());
     if !raw.is_empty() {
-        for item in group {
-            emit_stderr_lines(events, &item.host, &raw);
-        }
         return Err(summarize_nix_build_error(&raw, verbose));
     }
-    Err(format!(
-        "nix-store --realise exited with {}",
-        output.status.code().unwrap_or(1)
-    ))
+    Err(format!("nix-store --realise exited with {}", output.exit_code))
 }
 
 fn emit_stderr_lines(events: &EventSender, host: &str, raw: &str) {
@@ -772,6 +818,106 @@ pub(crate) async fn verify_remote_out_paths(
         .filter(|l| !l.is_empty())
         .map(ToOwned::to_owned)
         .collect()
+}
+
+struct LocalStreamCtx<'a> {
+    events: &'a EventSender,
+    hosts: &'a [String],
+}
+
+struct StreamedOutput {
+    exit_code: i32,
+    stderr: String,
+}
+
+async fn run_local_nix_streaming(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+    context: &str,
+    stream_ctx: &LocalStreamCtx<'_>,
+) -> Result<(), BuildError> {
+    let output = exec_local_streaming(program, args, nix_sshopts, stream_ctx).await?;
+    if output.exit_code != 0 {
+        let stderr = enrich_nix_stderr(output.stderr.trim().to_string());
+        return Err(BuildError::CommandFailed {
+            program: program.to_string(),
+            context: context.to_string(),
+            code: output.exit_code,
+            stderr,
+        });
+    }
+    Ok(())
+}
+
+async fn exec_local_streaming(
+    program: &str,
+    args: &[String],
+    nix_sshopts: Option<&str>,
+    stream_ctx: &LocalStreamCtx<'_>,
+) -> Result<StreamedOutput, BuildError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(opts) = nix_sshopts {
+        cmd.env("NIX_SSHOPTS", opts);
+    }
+
+    let mut child = cmd.spawn().context(SpawnSnafu {
+        program: program.to_string(),
+    })?;
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+
+    let out_hosts = stream_ctx.hosts.to_vec();
+    let err_hosts = out_hosts.clone();
+    let out_events = stream_ctx.events.clone();
+    let err_events = stream_ctx.events.clone();
+
+    let out_task = tokio::spawn(async move {
+        read_local_stream(stdout, out_hosts, LogStream::Stdout, out_events).await
+    });
+    let err_task = tokio::spawn(async move {
+        read_local_stream(stderr, err_hosts, LogStream::Stderr, err_events).await
+    });
+
+    let status = child.wait().await.context(SpawnSnafu {
+        program: program.to_string(),
+    })?;
+    let _ = out_task.await;
+    let stderr_text = err_task
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    Ok(StreamedOutput {
+        exit_code: status.code().unwrap_or(1),
+        stderr: stderr_text,
+    })
+}
+
+async fn read_local_stream<R: AsyncRead + Unpin>(
+    reader: R,
+    hosts: Vec<String>,
+    stream: LogStream,
+    events: EventSender,
+) -> Result<String, std::io::Error> {
+    let mut lines = BufReader::new(reader).lines();
+    let mut collected = String::new();
+    while let Some(line) = lines.next_line().await? {
+        for host in &hosts {
+            events.emit_log(host, stream, &line);
+        }
+        if !collected.is_empty() {
+            collected.push('\n');
+        }
+        collected.push_str(&line);
+    }
+    Ok(collected)
 }
 
 pub(crate) async fn run_local_nix(

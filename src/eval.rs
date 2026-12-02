@@ -9,6 +9,7 @@ use tokio::process::Command;
 use crate::cli::TargetArgs;
 use crate::config::{HiveMeta, NodeMeta};
 use crate::error::{EvalError, ParseJsonSnafu, SpawnSnafu};
+use crate::events::{EventSender, HostPhase, PlutoEvent};
 use crate::selector::HostSelector;
 
 /// Options controlling `nix-eval-jobs` execution.
@@ -372,6 +373,23 @@ impl NixEvaluator {
 
     /// Evaluates selected host system derivations in a single `nix-eval-jobs` pass.
     pub async fn evaluate_jobs(&self, opts: &EvalOptions) -> Result<EvalReport, EvalError> {
+        self.evaluate_jobs_with_events(opts, None).await
+    }
+
+    /// Evaluates selected host derivations, emitting `Evaluated`/`Failed` events as each host finishes.
+    pub async fn evaluate_jobs_streaming(
+        &self,
+        opts: &EvalOptions,
+        events: &EventSender,
+    ) -> Result<EvalReport, EvalError> {
+        self.evaluate_jobs_with_events(opts, Some(events)).await
+    }
+
+    async fn evaluate_jobs_with_events(
+        &self,
+        opts: &EvalOptions,
+        events: Option<&EventSender>,
+    ) -> Result<EvalReport, EvalError> {
         let flake_target = format!("{}#deployHive.jobs", opts.flake_ref);
         let mut cmd = Command::new("nix-eval-jobs");
         cmd.arg("--workers")
@@ -417,9 +435,23 @@ impl NixEvaluator {
             }
             match parse_eval_job_line(&line)? {
                 ParsedJob::Ok(host_job) => {
+                    if let Some(ev) = events {
+                        ev.emit(PlutoEvent::HostPhase {
+                            host: host_job.host.clone(),
+                            phase: HostPhase::Evaluated,
+                            detail: Some(host_job.out_path.clone()),
+                        });
+                    }
                     report.jobs.insert(host_job.host.clone(), host_job);
                 }
                 ParsedJob::Err { host, error } => {
+                    if let Some(ev) = events {
+                        ev.emit(PlutoEvent::HostPhase {
+                            host: host.clone(),
+                            phase: HostPhase::Failed,
+                            detail: Some(error.clone()),
+                        });
+                    }
                     report.errors.insert(host, error);
                 }
             }

@@ -240,7 +240,27 @@ impl SshClient {
             remote_cmd.to_string()
         };
 
-        self.execute_ssh(target, &effective_cmd, opts).await
+        self.execute_ssh(target, &effective_cmd, opts, None).await
+    }
+
+    /// Runs a remote command and broadcasts streamed stdout/stderr lines to `log_hosts`.
+    pub async fn run_broadcast(
+        &self,
+        target: &SshTarget,
+        remote_cmd: &str,
+        mut opts: SshExecOpts,
+        log_hosts: &[String],
+    ) -> Result<SshOutput, SshError> {
+        opts.stream_logs = true;
+        let effective_cmd = if opts.privileged {
+            let is_root = self.ensure_uid_known(target).await?;
+            wrap_privileged_cmd(remote_cmd, is_root)
+        } else {
+            remote_cmd.to_string()
+        };
+
+        self.execute_ssh(target, &effective_cmd, opts, Some(log_hosts.to_vec()))
+            .await
     }
 
     /// Runs a privileged remote command, using `sudo -n` automatically when not root.
@@ -276,7 +296,7 @@ impl SshClient {
             privileged: false,
         };
         let out = self
-            .run_ssh_command(target, "id -u", probe_opts, !guard.established)
+            .run_ssh_command(target, "id -u", probe_opts, !guard.established, None)
             .await?;
         if out.exit_code != 0 {
             return Err(SshError::CommandFailed {
@@ -296,21 +316,27 @@ impl SshClient {
         target: &SshTarget,
         remote_cmd: &str,
         opts: SshExecOpts,
+        log_hosts: Option<Vec<String>>,
     ) -> Result<SshOutput, SshError> {
         if opts.mode == SshMode::Fresh {
-            return self.run_ssh_command(target, remote_cmd, opts, true).await;
+            return self
+                .run_ssh_command(target, remote_cmd, opts, true, log_hosts)
+                .await;
         }
 
         let host_lock = self.host_mutex(&target.name).await;
         let mut guard = host_lock.lock().await;
         if !guard.established {
-            let out = self.run_ssh_command(target, remote_cmd, opts, true).await?;
+            let out = self
+                .run_ssh_command(target, remote_cmd, opts, true, log_hosts)
+                .await?;
             guard.established = true;
             return Ok(out);
         }
         drop(guard);
 
-        self.run_ssh_command(target, remote_cmd, opts, false).await
+        self.run_ssh_command(target, remote_cmd, opts, false, log_hosts)
+            .await
     }
 
     async fn run_ssh_command(
@@ -319,6 +345,7 @@ impl SshClient {
         remote_cmd: &str,
         opts: SshExecOpts,
         needs_auth_slot: bool,
+        log_hosts: Option<Vec<String>>,
     ) -> Result<SshOutput, SshError> {
         let _permit = if needs_auth_slot {
             if let Some(sem) = &self.auth_semaphore {
@@ -337,7 +364,9 @@ impl SshClient {
             None
         };
 
-        let result = self.spawn_and_collect(target, remote_cmd, opts).await;
+        let result = self
+            .spawn_and_collect(target, remote_cmd, opts, log_hosts)
+            .await;
 
         if _permit.is_some()
             && let Some(events) = &self.events
@@ -355,6 +384,7 @@ impl SshClient {
         target: &SshTarget,
         remote_cmd: &str,
         opts: SshExecOpts,
+        log_hosts: Option<Vec<String>>,
     ) -> Result<SshOutput, SshError> {
         let control_arg = match opts.mode {
             SshMode::Multiplexed => Some(self.control_dir.as_path()),
@@ -383,13 +413,15 @@ impl SshClient {
             None
         };
         let events_err = events_out.clone();
-        let host_out = target.name.clone();
-        let host_err = target.name.clone();
+        let hosts_out = log_hosts.unwrap_or_else(|| vec![target.name.clone()]);
+        let hosts_err = hosts_out.clone();
 
-        let out_task =
-            tokio::spawn(async move { read_stream(stdout, host_out, LogStream::Stdout, events_out).await });
-        let err_task =
-            tokio::spawn(async move { read_stream(stderr, host_err, LogStream::Stderr, events_err).await });
+        let out_task = tokio::spawn(async move {
+            read_stream(stdout, hosts_out, LogStream::Stdout, events_out).await
+        });
+        let err_task = tokio::spawn(async move {
+            read_stream(stderr, hosts_err, LogStream::Stderr, events_err).await
+        });
 
         let status = match opts.timeout {
             Some(dur) => match tokio::time::timeout(dur, child.wait()).await {
@@ -451,7 +483,7 @@ impl Drop for SshClient {
 
 async fn read_stream<R: AsyncRead + Unpin>(
     reader: R,
-    host: String,
+    hosts: Vec<String>,
     stream: LogStream,
     events: Option<EventSender>,
 ) -> Result<String, std::io::Error> {
@@ -459,7 +491,9 @@ async fn read_stream<R: AsyncRead + Unpin>(
     let mut collected = String::new();
     while let Some(line) = lines.next_line().await? {
         if let Some(ev) = &events {
-            ev.emit_log(&host, stream, &line);
+            for host in &hosts {
+                ev.emit_log(host, stream, &line);
+            }
         }
         if !collected.is_empty() {
             collected.push('\n');
