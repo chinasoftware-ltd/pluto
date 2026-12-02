@@ -84,7 +84,10 @@ pub fn parse_eval_job_line(line: &str) -> Result<ParsedJob, EvalError> {
     let host = host.to_string();
 
     if let Some(error) = raw.error {
-        return Ok(ParsedJob::Err { host, error });
+        return Ok(ParsedJob::Err {
+            host,
+            error: enrich_eval_error(error),
+        });
     }
 
     let out_path = raw
@@ -248,7 +251,7 @@ impl NixEvaluator {
             return Err(EvalError::CommandFailed {
                 program: "nix-eval-jobs".to_string(),
                 code: status.code().unwrap_or(1),
-                stderr: stderr_text.trim().to_string(),
+                stderr: enrich_eval_error(stderr_text.trim().to_string()),
             });
         }
 
@@ -275,12 +278,7 @@ impl NixEvaluator {
         })?;
 
         if !output.status.success() {
-            let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if stderr.contains("does not provide attribute") && stderr.contains("deployHive") {
-                stderr.push_str(
-                    "\nhint: export 'deployHive = pluto.lib.mkHive ...;' in your flake.nix",
-                );
-            }
+            let stderr = enrich_eval_error(String::from_utf8_lossy(&output.stderr).trim().to_string());
             return Err(EvalError::CommandFailed {
                 program: "nix eval".to_string(),
                 code: output.status.code().unwrap_or(1),
@@ -290,6 +288,29 @@ impl NixEvaluator {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+fn enrich_eval_error(mut msg: String) -> String {
+    let hints = [
+        (
+            msg.contains("does not provide attribute") && msg.contains("deployHive"),
+            "export 'deployHive = pluto.lib.mkHive ...;' in your flake.nix",
+        ),
+        (
+            msg.contains("nix.registry.nixpkgs.to") && msg.contains("conflicting definition"),
+            "Building with an uninstantiated nixpkgs as input sets nix.registry.nixpkgs.to by default. If your config manages it too, set nixpkgs.flake.setFlakeRegistry = false and nixpkgs.flake.setNixPath = false (or pass an instantiated pkgs to meta.nixpkgs).",
+        ),
+    ];
+    for (matched, hint) in hints {
+        if matched {
+            if !msg.is_empty() && !msg.ends_with('\n') {
+                msg.push('\n');
+            }
+            msg.push_str("hint: ");
+            msg.push_str(hint);
+        }
+    }
+    msg
 }
 
 #[cfg(test)]
@@ -347,6 +368,21 @@ mod tests {
                 error: "attribute 'foo' missing".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn adds_hint_on_nix_registry_nixpkgs_conflict() {
+        let line = r#"{"attr":"host-01","error":"The option `nix.registry.nixpkgs.to.path' has conflicting definition values:"}"#;
+        let parsed = parse_eval_job_line(line).unwrap();
+        match parsed {
+            ParsedJob::Err { host, error } => {
+                assert_eq!(host, "host-01");
+                assert!(error.contains("Building with an uninstantiated nixpkgs as input"));
+                assert!(error.contains("nixpkgs.flake.setFlakeRegistry = false"));
+                assert!(error.contains("nixpkgs.flake.setNixPath = false"));
+            }
+            ParsedJob::Ok(_) => panic!("expected eval error"),
+        }
     }
 
     #[test]
