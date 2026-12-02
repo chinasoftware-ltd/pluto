@@ -225,11 +225,15 @@ fn is_ssh_yes(val: Option<&serde_json::Value>) -> bool {
 #[derive(Debug, Deserialize)]
 struct FlakeLockFile {
     #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
     nodes: BTreeMap<String, FlakeLockNode>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FlakeLockNode {
+    #[serde(default)]
+    inputs: BTreeMap<String, serde_json::Value>,
     locked: Option<FlakeLockedInfo>,
     original: Option<FlakeOriginalInfo>,
 }
@@ -253,7 +257,7 @@ pub struct LockCheckParams<'a> {
     pub now: DateTime<Utc>,
 }
 
-/// Checks `flake.lock` input ages against `params.max_age_days` for local flake directories.
+/// Checks direct `nixpkgs` inputs in `flake.lock` against `params.max_age_days`.
 pub fn check_flake_lock(
     flake_ref: &str,
     params: &LockCheckParams<'_>,
@@ -274,7 +278,7 @@ pub fn check_flake_lock(
     check_flake_lock_str(&raw, params, policy, report)
 }
 
-/// Parses `flake.lock` JSON content and emits staleness findings past `params.max_age_days`.
+/// Parses `flake.lock` JSON and flags direct `nixpkgs` inputs older than `params.max_age_days`.
 pub fn check_flake_lock_str(
     raw_json: &str,
     params: &LockCheckParams<'_>,
@@ -288,8 +292,19 @@ pub fn check_flake_lock_str(
         context: "flake.lock".to_string(),
     })?;
 
-    for (name, node) in &lock.nodes {
-        if name == "root" {
+    let root_key = lock.root.as_deref().unwrap_or("root");
+    let Some(root_node) = lock.nodes.get(root_key) else {
+        return Ok(());
+    };
+
+    for (input_name, target) in &root_node.inputs {
+        let Some(node_key) = target.as_str() else {
+            continue;
+        };
+        let Some(node) = lock.nodes.get(node_key) else {
+            continue;
+        };
+        if !is_nixpkgs_input(input_name, node) {
             continue;
         }
         let Some(last_mod) = node.locked.as_ref().and_then(|l| l.last_modified) else {
@@ -305,25 +320,10 @@ pub fn check_flake_lock_str(
             continue;
         }
 
-        let is_nixpkgs = name == "nixpkgs"
-            || name.starts_with("nixpkgs-")
-            || node
-                .locked
-                .as_ref()
-                .and_then(|l| l.repo.as_deref())
-                .is_some_and(|r| r.eq_ignore_ascii_case("nixpkgs"))
-            || node
-                .original
-                .as_ref()
-                .and_then(|o| o.repo.as_deref())
-                .is_some_and(|r| r.eq_ignore_ascii_case("nixpkgs"));
-
-        let severity = if is_nixpkgs && age_days > params.max_age_days.saturating_mul(2) {
+        let severity = if age_days > params.max_age_days.saturating_mul(2) {
             Severity::High
-        } else if is_nixpkgs {
-            Severity::Medium
         } else {
-            Severity::Low
+            Severity::Medium
         };
 
         report.add_or_merge(AuditFinding {
@@ -331,16 +331,32 @@ pub fn check_flake_lock_str(
             severity,
             category: FindingCategory::Lock,
             title: format!(
-                "Flake input '{name}' is {age_days} days old (limit: {}d)",
+                "Flake input '{input_name}' is {age_days} days old (limit: {}d)",
                 params.max_age_days
             ),
             detail: None,
-            remediation: Some(format!("Run 'nix flake update {name}' and deploy")),
+            remediation: Some(format!("Run 'nix flake update {input_name}' and deploy")),
             targets: vec![params.hive_label.to_string()],
         });
     }
 
     Ok(())
+}
+
+fn is_nixpkgs_input(input_name: &str, node: &FlakeLockNode) -> bool {
+    input_name == "nixpkgs"
+        || input_name.starts_with("nixpkgs-")
+        || input_name.starts_with("nixpkgs_")
+        || node
+            .locked
+            .as_ref()
+            .and_then(|l| l.repo.as_deref())
+            .is_some_and(|r| r.eq_ignore_ascii_case("nixpkgs"))
+        || node
+            .original
+            .as_ref()
+            .and_then(|o| o.repo.as_deref())
+            .is_some_and(|r| r.eq_ignore_ascii_case("nixpkgs"))
 }
 
 /// Parameters controlling live SSH drift probing for one hive.
@@ -567,18 +583,34 @@ mod tests {
     }
 
     #[test]
-    fn flags_stale_nixpkgs_and_other_flake_lock_inputs() {
+    fn flags_only_direct_stale_nixpkgs_inputs_and_ignores_subdependencies() {
         let now = DateTime::from_timestamp(1_780_000_000, 0).unwrap();
-        let old_nixpkgs = now.timestamp() - (75 * 86_400);
-        let fresh_input = now.timestamp() - (5 * 86_400);
-        let old_other = now.timestamp() - (45 * 86_400);
+        let very_old = now.timestamp() - (75 * 86_400);
+        let moderately_old = now.timestamp() - (45 * 86_400);
+        let fresh = now.timestamp() - (5 * 86_400);
+        let ancient = now.timestamp() - (400 * 86_400);
         let lock = format!(
             r#"{{
+                "root": "root",
                 "nodes": {{
-                    "root": {{}},
-                    "nixpkgs": {{ "locked": {{ "lastModified": {old_nixpkgs}, "repo": "nixpkgs" }} }},
-                    "fresh": {{ "locked": {{ "lastModified": {fresh_input}, "repo": "fresh" }} }},
-                    "other": {{ "locked": {{ "lastModified": {old_other}, "repo": "other" }} }}
+                    "root": {{
+                        "inputs": {{
+                            "nixpkgs": "nixpkgs",
+                            "nixpkgs-stable": "nixpkgs-stable",
+                            "nixpkgs-fresh": "nixpkgs-fresh",
+                            "flake-utils": "flake-utils",
+                            "helper": "helper"
+                        }}
+                    }},
+                    "nixpkgs": {{ "locked": {{ "lastModified": {very_old}, "repo": "nixpkgs" }} }},
+                    "nixpkgs-stable": {{ "locked": {{ "lastModified": {moderately_old}, "repo": "nixpkgs" }} }},
+                    "nixpkgs-fresh": {{ "locked": {{ "lastModified": {fresh}, "repo": "nixpkgs" }} }},
+                    "flake-utils": {{ "locked": {{ "lastModified": {ancient}, "repo": "flake-utils" }} }},
+                    "helper": {{
+                        "inputs": {{ "nixpkgs": "nixpkgs_2" }},
+                        "locked": {{ "lastModified": {fresh}, "repo": "helper" }}
+                    }},
+                    "nixpkgs_2": {{ "locked": {{ "lastModified": {ancient}, "repo": "nixpkgs" }} }}
                 }}
             }}"#
         );
@@ -597,9 +629,27 @@ mod tests {
         };
         check_flake_lock_str(&lock, &params, &policy, &mut report).unwrap();
         assert_eq!(report.findings.len(), 2);
-        let nk = report.findings.iter().find(|f| f.title.contains("nixpkgs")).unwrap();
-        assert_eq!(nk.severity, Severity::High);
-        let other = report.findings.iter().find(|f| f.title.contains("other")).unwrap();
-        assert_eq!(other.severity, Severity::Low);
+
+        let main = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("'nixpkgs'"))
+            .unwrap();
+        assert_eq!(main.severity, Severity::High);
+        assert_eq!(
+            main.remediation.as_deref(),
+            Some("Run 'nix flake update nixpkgs' and deploy")
+        );
+
+        let stable = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("'nixpkgs-stable'"))
+            .unwrap();
+        assert_eq!(stable.severity, Severity::Medium);
+        assert_eq!(
+            stable.remediation.as_deref(),
+            Some("Run 'nix flake update nixpkgs-stable' and deploy")
+        );
     }
 }
