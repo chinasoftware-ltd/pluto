@@ -91,6 +91,7 @@
               name = "direct-inst-pkgs";
               nixpkgs = instPkgs;
               builder = "my-builder";
+              buildLocal = true;
               attic = {
                 endpoint = "https://attic.vpn.internal/";
                 cache = "fleet";
@@ -124,6 +125,7 @@
               networking.hostName = "custom-01";
               deployment.host = "10.99.0.1";
               deployment.port = 2222;
+              deployment.buildLocal = false;
             };
             broken-01 = { ... }: {
               deployment.host = throw "broken-host-should-not-be-forced";
@@ -205,6 +207,7 @@
             (multiHive.meta.builder.x86_64-linux == "ssh://builder-x86.vpn.internal")
             (multiHive.meta.builder.aarch64-linux == "ssh://builder-arm.vpn.internal")
             (multiHive.meta.attic.cache == "fleet")
+            (multiHive.meta.buildLocal == null)
             (multiHive.meta.rollout.concurrency == 8)
             (multiHive.meta.rollout.canaryMaxFailures == 0)
             (multiHive.meta.rollout.waveMaxFailures == 1)
@@ -241,17 +244,20 @@
 
             (directHive.meta.name == "direct-inst-pkgs")
             (directHive.meta.builder == "my-builder")
+            (directHive.meta.buildLocal == true)
             (directHive.meta.attic.endpoint == "https://attic.vpn.internal")
             (directHive.meta.attic.publicKey == null)
             (directHive.nodeMeta.app-01.host == "app-01.tail.internal")
             (directHive.nodeMeta.app-01.system == "x86_64-linux")
             (directHive.nodeMeta.app-01.port == null)
+            (directHive.nodeMeta.app-01.buildLocal == null)
             (lib.sort builtins.lessThan directHive.nodeMeta.app-01.tags == [ "app" "base" ])
             (directHive.nixosConfigurations.app-01.config.environment.etc."role".text == "api")
             (directHive.nixosConfigurations.app-01.config.nixpkgs.config.allowUnfree == true)
             (directHive.nixosConfigurations.app-01.config.nix.settings.extra-substituters == [ "https://attic.vpn.internal/fleet" ])
             (directHive.nodeMeta.custom-01.host == "10.99.0.1")
             (directHive.nodeMeta.custom-01.port == 2222)
+            (directHive.nodeMeta.custom-01.buildLocal == false)
             (builtins.elem "broken-01" (builtins.attrNames directHive.nodeMeta))
 
             (configHostHive.nodeMeta.db-01.host == "primary-db.net.internal")

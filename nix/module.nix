@@ -66,6 +66,12 @@ in
       default = 1;
     };
 
+    buildLocal = mkOption {
+      type = types.nullOr types.bool;
+      default = null;
+      description = "Build locally on the operator machine and copy closures directly over SSH";
+    };
+
     buildOnTarget = mkOption {
       type = types.bool;
       default = false;

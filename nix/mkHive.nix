@@ -85,6 +85,7 @@ let
           "builder"
           "attic"
           "rollout"
+          "buildLocal"
           "nodeNixpkgs"
           "nodeSpecialArgs"
         ];
@@ -154,10 +155,18 @@ let
     else
       throw "pluto.lib.mkHive: meta.attic must be null or { endpoint, cache, publicKey? }";
 
+  rawBuildLocal = rawMeta.buildLocal or null;
+  validatedBuildLocal =
+    if rawBuildLocal == null || builtins.isBool rawBuildLocal then
+      rawBuildLocal
+    else
+      throw "pluto.lib.mkHive: meta.buildLocal must be null or a boolean";
+
   hiveMeta = builtins.seq _validateTopLevel {
     name = rawMeta.name or "default";
     builder = validatedBuilder;
     attic = validatedAttic;
+    buildLocal = validatedBuildLocal;
     rollout = {
       concurrency = 16;
       canaryMaxFailures = 0;
