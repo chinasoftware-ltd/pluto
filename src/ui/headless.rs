@@ -466,7 +466,12 @@ pub fn format_build_summary(state: &AppState, no_color: bool) -> String {
         return out;
     }
 
-    let name_w = state.hosts.keys().map(String::len).max().unwrap_or(0);
+    let name_w = state
+        .hosts
+        .keys()
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(0);
     for host in state.hosts.values() {
         let _ = writeln!(out, "{}", format_build_line(host, name_w, no_color));
     }
@@ -482,7 +487,7 @@ fn format_build_line(host: &HostView, name_w: usize, no_color: bool) -> String {
             "  {} {}  {}",
             colorize("✓", "32;1", no_color),
             host_label,
-            colorize("built", "32", no_color),
+            colorize("success", "32", no_color),
         ),
         HostPhase::Failed => format!(
             "  {} {}  {}",
@@ -950,5 +955,42 @@ mod tests {
         assert!(diff.contains("Unchanged (1): h3"));
         assert!(diff.contains("[h1, h2] (2 hosts) (reboot required): +1 -0 ~0 pkgs"));
         assert!(diff.contains("  + jq 1.7"));
+    }
+
+    #[test]
+    fn formats_build_summary_with_success_label_and_aligned_column() {
+        let mut state = AppState {
+            hive: "lab".to_string(),
+            mode: Some(DeployMode::Build),
+            ..AppState::default()
+        };
+        let now = Utc::now();
+        for host in ["short", "very-long-hostname-over-18"] {
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostDiscovered {
+                    host: host.to_string(),
+                    wave: 0,
+                    arch: "x86_64-linux".to_string(),
+                    build_on_target: false,
+                },
+            });
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostPhase {
+                    host: host.to_string(),
+                    phase: HostPhase::Built,
+                    detail: None,
+                },
+            });
+        }
+
+        let summary = format_build_summary(&state, true);
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!summary.contains("built"));
+        let col0 = lines[0].find("success").unwrap();
+        let col1 = lines[1].find("success").unwrap();
+        assert_eq!(col0, col1);
     }
 }

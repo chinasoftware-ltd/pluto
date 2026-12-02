@@ -130,13 +130,23 @@ pub fn build_inline_lines(
         return out;
     }
 
+    let name_w = state
+        .hosts
+        .keys()
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(0);
+    let line_ctx = InlineLineCtx {
+        mode: state.mode,
+        name_w,
+        tick,
+        no_color,
+    };
+
     let all_hosts: Vec<&HostView> = state.hosts.values().collect();
     if all_hosts.len() <= slots {
         for host in all_hosts {
-            out.push(truncate_visible(
-                &format_host_line(host, tick, no_color),
-                max_width,
-            ));
+            out.push(truncate_visible(&format_host_line(host, &line_ctx), max_width));
         }
         return out;
     }
@@ -144,7 +154,7 @@ pub fn build_inline_lines(
     let active: Vec<&HostView> = all_hosts
         .iter()
         .copied()
-        .filter(|h| is_active_phase(h.phase))
+        .filter(|h| is_active_phase(state.mode, h.phase))
         .collect();
     let queued = all_hosts
         .iter()
@@ -153,10 +163,7 @@ pub fn build_inline_lines(
 
     let host_slots = slots.saturating_sub(1);
     for host in active.iter().take(host_slots) {
-        out.push(truncate_visible(
-            &format_host_line(host, tick, no_color),
-            max_width,
-        ));
+        out.push(truncate_visible(&format_host_line(host, &line_ctx), max_width));
     }
 
     let hidden_active = active.len().saturating_sub(host_slots);
@@ -200,12 +207,12 @@ fn format_header_line(
     let done = state
         .hosts
         .values()
-        .filter(|h| matches!(h.phase, HostPhase::Done | HostPhase::Skipped))
+        .filter(|h| is_done_phase(state.mode, h.phase))
         .count();
     let active = state
         .hosts
         .values()
-        .filter(|h| is_active_phase(h.phase))
+        .filter(|h| is_active_phase(state.mode, h.phase))
         .count();
     let err = state
         .hosts
@@ -263,8 +270,16 @@ fn format_active_wave_line(state: &AppState, no_color: bool) -> Option<String> {
     Some(format!("  {label:<16} [{bar}] {status}"))
 }
 
-fn format_host_line(host: &HostView, tick: u64, no_color: bool) -> String {
-    let spin = spinner_frame(tick);
+struct InlineLineCtx {
+    mode: Option<DeployMode>,
+    name_w: usize,
+    tick: u64,
+    no_color: bool,
+}
+
+fn format_host_line(host: &HostView, ctx: &InlineLineCtx) -> String {
+    let spin = spinner_frame(ctx.tick);
+    let is_build = ctx.mode == Some(DeployMode::Build);
     let (icon, phase_label, color) = if host.auth_touch_since.is_some() {
         ("!", "touch auth", "36")
     } else {
@@ -274,6 +289,7 @@ fn format_host_line(host: &HostView, tick: u64, no_color: bool) -> String {
             HostPhase::Evaluated => (spin, "evaluated", "34"),
             HostPhase::Building => (spin, "building", "34"),
             HostPhase::BuildingOnTarget => (spin, "building on target", "36"),
+            HostPhase::Built if is_build => ("✓", "success", "32"),
             HostPhase::Built => (spin, "built", "36"),
             HostPhase::Pulling => (spin, "pulling", "36"),
             HostPhase::Activating => (spin, "activating", "33"),
@@ -281,6 +297,7 @@ fn format_host_line(host: &HostView, tick: u64, no_color: bool) -> String {
             HostPhase::Checking => (spin, "checking", "35"),
             HostPhase::Finalizing => (spin, "finalizing", "33"),
             HostPhase::Running => (spin, "running", "35"),
+            HostPhase::Done if is_build => ("✓", "success", "32"),
             HostPhase::Done => ("✓", "done", "32"),
             HostPhase::Skipped => ("=", "unchanged", "90"),
             HostPhase::RolledBack => ("↩", "rolled back", "33"),
@@ -292,16 +309,16 @@ fn format_host_line(host: &HostView, tick: u64, no_color: bool) -> String {
         .detail
         .as_deref()
         .filter(|d| !d.is_empty() && !d.starts_with("/nix/store/"))
-        .map(|d| format!("  {}", colorize(d, "90", no_color)))
+        .map(|d| format!("  {}", colorize(d, "90", ctx.no_color)))
         .unwrap_or_default();
 
-    let padded = format!("{:<18}", host.name);
-    let host_label = colorize(&padded, "1", no_color);
+    let padded = format!("{:<width$}", host.name, width = ctx.name_w);
+    let host_label = colorize(&padded, "1", ctx.no_color);
     format!(
-        "  {} {} {}{}",
-        colorize(icon, color, no_color),
+        "  {} {}  {}{}",
+        colorize(icon, color, ctx.no_color),
         host_label,
-        colorize(phase_label, color, no_color),
+        colorize(phase_label, color, ctx.no_color),
         detail
     )
 }
@@ -342,15 +359,17 @@ fn print_final_summary(state: &AppState, cfg: &InlineConsumerConfig) {
     }
 }
 
-fn is_active_phase(phase: HostPhase) -> bool {
-    !matches!(
-        phase,
-        HostPhase::Queued
-            | HostPhase::Done
-            | HostPhase::Skipped
-            | HostPhase::RolledBack
-            | HostPhase::Failed
-    )
+fn is_done_phase(mode: Option<DeployMode>, phase: HostPhase) -> bool {
+    matches!(phase, HostPhase::Done | HostPhase::Skipped)
+        || (mode == Some(DeployMode::Build) && phase == HostPhase::Built)
+}
+
+fn is_active_phase(mode: Option<DeployMode>, phase: HostPhase) -> bool {
+    !is_done_phase(mode, phase)
+        && !matches!(
+            phase,
+            HostPhase::Queued | HostPhase::RolledBack | HostPhase::Failed
+        )
 }
 
 fn progress_bar(done: usize, total: usize, width: usize) -> String {
@@ -487,5 +506,56 @@ mod tests {
         assert!(lines.iter().all(|l| l.chars().count() <= 79));
         assert!(lines.last().unwrap().contains("more active"));
         assert!(lines.last().unwrap().contains("queued"));
+    }
+
+    #[test]
+    fn aligns_evaluating_and_build_success_columns_for_long_hostnames() {
+        let mut state = AppState::default();
+        state.apply(&stamp(PlutoEvent::RunStarted {
+            run_id: "r2".into(),
+            hive: "lab".into(),
+            git_rev: "abc".into(),
+            mode: DeployMode::Build,
+        }));
+        for name in ["web-1", "very-long-hostname-over-18"] {
+            state.apply(&stamp(PlutoEvent::HostDiscovered {
+                host: name.into(),
+                wave: 0,
+                arch: "x86_64-linux".into(),
+                build_on_target: false,
+            }));
+            state.apply(&stamp(PlutoEvent::HostPhase {
+                host: name.into(),
+                phase: HostPhase::Evaluating,
+                detail: None,
+            }));
+        }
+
+        let eval_lines = build_inline_lines(&state, 0, Duration::from_secs(1), 100, 24, true);
+        let col_a = eval_lines[1][..eval_lines[1].find("evaluating").unwrap()]
+            .chars()
+            .count();
+        let col_b = eval_lines[2][..eval_lines[2].find("evaluating").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(col_a, col_b);
+
+        state.apply(&stamp(PlutoEvent::HostPhase {
+            host: "web-1".into(),
+            phase: HostPhase::Built,
+            detail: None,
+        }));
+        let build_lines = build_inline_lines(&state, 1, Duration::from_secs(3), 100, 24, true);
+        assert!(build_lines[0].contains("done:1/2"));
+        assert!(build_lines[1].contains("very-long-hostname-over-18"));
+        assert!(build_lines[2].contains("web-1") && build_lines[2].contains("success"));
+        assert!(!build_lines[2].contains("built"));
+        let eval_col = build_lines[1][..build_lines[1].find("evaluating").unwrap()]
+            .chars()
+            .count();
+        let ok_col = build_lines[2][..build_lines[2].find("success").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(eval_col, ok_col);
     }
 }
