@@ -29,7 +29,7 @@
 
   raspi-01 = { ... }: {
     imports = [ ./roles/raspi.nix ./hosts/raspi-01.nix ];
-    pluto = {
+    deployment = {
       host = "raspi-01.vpn.internal";
       wave = 0;
       tags = [ "canary" ];
@@ -38,7 +38,7 @@
 
   nuc-01 = { ... }: {
     imports = [ ./roles/nuc.nix ./roles/api-service.nix ./hosts/nuc-01.nix ];
-    pluto = {
+    deployment = {
       host = "nuc-01.vpn.internal";
       wave = 0;
       tags = [ "canary" ];

@@ -16,6 +16,6 @@
 
   web-01 = { ... }: {
     networking.hostName = "web-01";
-    pluto.tags = [ "web" ];
+    deployment.tags = [ "web" ];
   };
 }

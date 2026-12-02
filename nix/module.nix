@@ -1,7 +1,7 @@
 { config, lib, ... }:
 let
   inherit (lib) mkOption mkIf types;
-  cfg = config.pluto;
+  cfg = config.deployment;
 
   checkSubmodule = types.submodule {
     options = {
@@ -31,21 +31,23 @@ let
   };
 in
 {
-  options.pluto = {
+  options.deployment = {
     enable = mkOption {
       type = types.bool;
       default = true;
     };
     host = mkOption {
       type = types.str;
+      default = config.networking.hostName;
+      defaultText = lib.literalExpression "config.networking.hostName";
     };
     user = mkOption {
       type = types.nullOr types.str;
       default = null;
     };
     port = mkOption {
-      type = types.port;
-      default = 22;
+      type = types.nullOr types.port;
+      default = null;
     };
     proxyJump = mkOption {
       type = types.nullOr types.str;

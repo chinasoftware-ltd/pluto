@@ -4,10 +4,10 @@
     pluto.url = "path:../../..";
   };
 
-  outputs = { self, nixpkgs, pluto, ... }@inputs:
+  outputs = { nixpkgs, pluto, ... }@inputs:
     let
       deployHive = pluto.lib.mkHive {
-        inherit nixpkgs self;
+        inherit nixpkgs;
         specialArgs = { inherit inputs; };
         file = ./hive.nix;
       };

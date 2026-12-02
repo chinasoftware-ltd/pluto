@@ -71,14 +71,132 @@
           lib = nixpkgs.lib;
 
           multiHive = mkHive {
-            inherit nixpkgs self;
+            inherit nixpkgs;
+            specialArgs = { inputs = { inherit self nixpkgs; }; };
             file = ./tests/fixtures/hive/hive.nix;
           };
 
           singleHive = mkHive {
-            inherit nixpkgs self;
+            inherit nixpkgs;
             file = ./tests/fixtures/single-builder.nix;
           };
+
+          instPkgs = import nixpkgs {
+            system = "x86_64-linux";
+            config.allowUnfree = true;
+          };
+
+          directHive = mkHive {
+            meta = {
+              name = "direct-inst-pkgs";
+              nixpkgs = instPkgs;
+              builder = "my-builder";
+              attic = {
+                endpoint = "https://attic.vpn.internal/";
+                cache = "fleet";
+              };
+              host = name: "${name}.tail.internal";
+              nodeSpecialArgs.app-01 = { customRole = "api"; };
+            };
+            defaults = [
+              ({ ... }: {
+                system.stateVersion = "25.05";
+                fileSystems."/" = {
+                  device = "/dev/null";
+                  fsType = "ext4";
+                };
+                boot.loader.grub.enable = false;
+              })
+              ({ ... }: {
+                deployment.tags = [ "base" ];
+              })
+            ];
+            app-01 = [
+              ({ customRole, ... }: {
+                networking.hostName = "app-01";
+                environment.etc."role".text = customRole;
+              })
+              ({ ... }: {
+                deployment.tags = [ "app" ];
+              })
+            ];
+            custom-01 = { ... }: {
+              networking.hostName = "custom-01";
+              deployment.host = "10.99.0.1";
+              deployment.port = 2222;
+            };
+            broken-01 = { ... }: {
+              deployment.host = throw "broken-host-should-not-be-forced";
+            };
+          };
+
+          configHostHive = mkHive {
+            meta = {
+              nixpkgs = nixpkgs;
+              system = "x86_64-linux";
+              host = { name, config, ... }: "${config.networking.hostName}.net.internal";
+            };
+            defaults = { ... }: {
+              system.stateVersion = "25.05";
+              fileSystems."/" = {
+                device = "/dev/null";
+                fsType = "ext4";
+              };
+              boot.loader.grub.enable = false;
+            };
+            db-01 = { ... }: {
+              networking.hostName = "primary-db";
+            };
+          };
+
+          existingConfigs = {
+            plain-host = nixpkgs.lib.nixosSystem {
+              system = "x86_64-linux";
+              modules = [
+                ({ ... }: {
+                  system.stateVersion = "25.05";
+                  fileSystems."/" = {
+                    device = "/dev/null";
+                    fsType = "ext4";
+                  };
+                  boot.loader.grub.enable = false;
+                  networking.hostName = "plain-host";
+                })
+              ];
+            };
+            tagged-host = nixpkgs.lib.nixosSystem {
+              system = "x86_64-linux";
+              modules = [
+                plutoModule
+                ({ ... }: {
+                  system.stateVersion = "25.05";
+                  fileSystems."/" = {
+                    device = "/dev/null";
+                    fsType = "ext4";
+                  };
+                  boot.loader.grub.enable = false;
+                  networking.hostName = "tagged-host";
+                  deployment = {
+                    host = "tagged.custom.internal";
+                    tags = [ "existing" ];
+                  };
+                })
+              ];
+            };
+          };
+
+          wrappedHive = mkHive {
+            nixosConfigurations = existingConfigs;
+            meta = {
+              name = "wrapped";
+              host = name: "${name}.corp.internal";
+            };
+          };
+
+          typoCheck = builtins.tryEval (mkHive {
+            meta.nixpkgs = nixpkgs;
+            default = { ... }: { };
+          }).meta;
 
           expectedRev = self.rev or self.dirtyRev or "dirty";
 
@@ -95,6 +213,7 @@
             (singleHive.meta.builder == "ssh://builder.vpn.internal")
             (singleHive.nodeMeta.web-01.host == "web-01")
             (singleHive.nodeMeta.web-01.user == null)
+            (singleHive.nodeMeta.web-01.port == null)
             (singleHive.nodeMeta.web-01.wave == 1)
 
             (multiHive.nodeMeta.raspi-01.system == "aarch64-linux")
@@ -102,6 +221,7 @@
             (multiHive.nodeMeta.raspi-01.magicRollback.confirmTimeoutSecs == 120)
             (multiHive.nodeMeta.raspi-01.wave == 0)
             (multiHive.nodeMeta.raspi-01.user == null)
+            (multiHive.nodeMeta.raspi-01.port == null)
 
             (multiHive.nodeMeta.nuc-01.system == "x86_64-linux")
             (multiHive.nodeMeta.nuc-01.proxyJump == null)
@@ -118,6 +238,32 @@
             (multiHive.jobs.vm-01.drvPath == multiHive.nixosConfigurations.vm-01.config.system.build.toplevel.drvPath)
             (multiHive.jobs.vm-01.outPath == multiHive.nixosConfigurations.vm-01.config.system.build.toplevel.outPath)
             (multiHive.jobs.raspi-01.system == "aarch64-linux")
+
+            (directHive.meta.name == "direct-inst-pkgs")
+            (directHive.meta.builder == "my-builder")
+            (directHive.meta.attic.endpoint == "https://attic.vpn.internal")
+            (directHive.meta.attic.publicKey == null)
+            (directHive.nodeMeta.app-01.host == "app-01.tail.internal")
+            (directHive.nodeMeta.app-01.system == "x86_64-linux")
+            (directHive.nodeMeta.app-01.port == null)
+            (lib.sort builtins.lessThan directHive.nodeMeta.app-01.tags == [ "app" "base" ])
+            (directHive.nixosConfigurations.app-01.config.environment.etc."role".text == "api")
+            (directHive.nixosConfigurations.app-01.config.nixpkgs.config.allowUnfree == true)
+            (directHive.nixosConfigurations.app-01.config.nix.settings.extra-substituters == [ "https://attic.vpn.internal/fleet" ])
+            (directHive.nodeMeta.custom-01.host == "10.99.0.1")
+            (directHive.nodeMeta.custom-01.port == 2222)
+            (builtins.elem "broken-01" (builtins.attrNames directHive.nodeMeta))
+
+            (configHostHive.nodeMeta.db-01.host == "primary-db.net.internal")
+            (configHostHive.nodeMeta.db-01.system == "x86_64-linux")
+
+            (wrappedHive.meta.name == "wrapped")
+            (wrappedHive.nodeMeta.plain-host.host == "plain-host.corp.internal")
+            (wrappedHive.nodeMeta.plain-host.port == null)
+            (wrappedHive.nodeMeta.tagged-host.host == "tagged.custom.internal")
+            (wrappedHive.nodeMeta.tagged-host.tags == [ "existing" ])
+
+            (!typoCheck.success)
           ];
 
           allOk = lib.all (x: x) assertions;
