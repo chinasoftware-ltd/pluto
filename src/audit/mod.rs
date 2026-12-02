@@ -104,6 +104,16 @@ pub struct AuditFinding {
     pub targets: Vec<String>,
 }
 
+/// Local remediation action executed when `pluto audit --fix` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedFix {
+    pub hive: String,
+    pub input: String,
+    pub changed: bool,
+    pub detail: String,
+}
+
 /// Aggregated result of a `pluto audit` run across one or more hives.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +126,8 @@ pub struct AuditReport {
     pub packages_scanned: usize,
     pub suppressed_count: usize,
     pub patched_cves_filtered: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes_applied: Vec<AppliedFix>,
     pub findings: Vec<AuditFinding>,
 }
 
@@ -233,6 +245,29 @@ fn append_footer(out: &mut String, report: &AuditReport, no_color: bool) {
     if report.used_drv_approximation {
         let note = "Note: offline .drv scan may include build-time dependencies. Use --live --cve for exact runtime closures.";
         let _ = writeln!(out, "{}", paint(note, "90", no_color));
+    }
+    if !report.fixes_applied.is_empty() {
+        out.push('\n');
+        let _ = writeln!(out, "Applied fixes:");
+        let hive_w = report
+            .fixes_applied
+            .iter()
+            .map(|f| f.hive.chars().count())
+            .max()
+            .unwrap_or(0);
+        for fix in &report.fixes_applied {
+            let icon = if fix.changed {
+                paint("✓", "32;1", no_color)
+            } else {
+                paint("-", "90", no_color)
+            };
+            let padded = format!("{:<hive_w$}", fix.hive);
+            let _ = writeln!(out, "  {icon} {}  {}", paint(&padded, "1", no_color), fix.detail);
+        }
+        if report.fixes_applied.iter().any(|f| f.changed) {
+            let next = "Next: review flake.lock and run 'pluto diff' / 'pluto apply' to roll out.";
+            let _ = writeln!(out, "{}", paint(next, "90", no_color));
+        }
     }
 }
 

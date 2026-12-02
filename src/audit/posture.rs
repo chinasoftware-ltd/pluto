@@ -243,6 +243,8 @@ struct FlakeLockNode {
 struct FlakeLockedInfo {
     last_modified: Option<i64>,
     repo: Option<String>,
+    rev: Option<String>,
+    nar_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,21 +259,82 @@ pub struct LockCheckParams<'a> {
     pub now: DateTime<Utc>,
 }
 
+/// Direct `nixpkgs` inputs discovered in `flake.lock` and those exceeding the age limit.
+#[derive(Debug, Default)]
+pub struct LockCheckOutcome {
+    pub direct_nixpkgs_inputs: Vec<String>,
+    pub stale_inputs: Vec<String>,
+}
+
+/// Resolves `flake_ref` to a local flake directory when a local `flake.lock` exists.
+pub fn local_flake_dir(flake_ref: &str) -> Option<&Path> {
+    let raw = flake_ref.strip_prefix("path:").unwrap_or(flake_ref);
+    let dir = Path::new(raw);
+    dir.join("flake.lock").exists().then_some(dir)
+}
+
+/// Locked revision and timestamp snapshot for one direct flake input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedInputState {
+    pub rev: Option<String>,
+    pub last_modified: Option<i64>,
+}
+
+/// Reads the current locked revision and timestamp for each direct input in a local `flake.lock`.
+pub fn read_locked_input_states(
+    flake_ref: &str,
+    inputs: &[String],
+) -> Result<BTreeMap<String, LockedInputState>, AuditError> {
+    let Some(dir) = local_flake_dir(flake_ref) else {
+        return Ok(BTreeMap::new());
+    };
+    let lock_path = dir.join("flake.lock");
+    let raw = std::fs::read_to_string(&lock_path).context(ReadFileSnafu {
+        path: lock_path.clone(),
+    })?;
+    let lock: FlakeLockFile = serde_json::from_str(&raw).context(ParseJsonSnafu {
+        context: "flake.lock".to_string(),
+    })?;
+    let root_key = lock.root.as_deref().unwrap_or("root");
+    let Some(root_node) = lock.nodes.get(root_key) else {
+        return Ok(BTreeMap::new());
+    };
+
+    let mut states = BTreeMap::new();
+    for input_name in inputs {
+        let Some(node_key) = root_node
+            .inputs
+            .get(input_name)
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let Some(locked) = lock.nodes.get(node_key).and_then(|n| n.locked.as_ref()) else {
+            continue;
+        };
+        let rev = locked.rev.clone().or_else(|| locked.nar_hash.clone());
+        states.insert(
+            input_name.clone(),
+            LockedInputState {
+                rev,
+                last_modified: locked.last_modified,
+            },
+        );
+    }
+    Ok(states)
+}
+
 /// Checks direct `nixpkgs` inputs in `flake.lock` against `params.max_age_days`.
 pub fn check_flake_lock(
     flake_ref: &str,
     params: &LockCheckParams<'_>,
     policy: &SuppressionPolicy,
     report: &mut AuditReport,
-) -> Result<(), AuditError> {
-    if params.max_age_days == 0 {
-        return Ok(());
-    }
-    let lock_path = Path::new(flake_ref).join("flake.lock");
-    if !lock_path.exists() {
-        return Ok(());
-    }
-
+) -> Result<LockCheckOutcome, AuditError> {
+    let Some(dir) = local_flake_dir(flake_ref) else {
+        return Ok(LockCheckOutcome::default());
+    };
+    let lock_path = dir.join("flake.lock");
     let raw = std::fs::read_to_string(&lock_path).context(ReadFileSnafu {
         path: lock_path.clone(),
     })?;
@@ -284,17 +347,15 @@ pub fn check_flake_lock_str(
     params: &LockCheckParams<'_>,
     policy: &SuppressionPolicy,
     report: &mut AuditReport,
-) -> Result<(), AuditError> {
-    if params.max_age_days == 0 {
-        return Ok(());
-    }
+) -> Result<LockCheckOutcome, AuditError> {
     let lock: FlakeLockFile = serde_json::from_str(raw_json).context(ParseJsonSnafu {
         context: "flake.lock".to_string(),
     })?;
 
+    let mut outcome = LockCheckOutcome::default();
     let root_key = lock.root.as_deref().unwrap_or("root");
     let Some(root_node) = lock.nodes.get(root_key) else {
-        return Ok(());
+        return Ok(outcome);
     };
 
     for (input_name, target) in &root_node.inputs {
@@ -305,6 +366,11 @@ pub fn check_flake_lock_str(
             continue;
         };
         if !is_nixpkgs_input(input_name, node) {
+            continue;
+        }
+        outcome.direct_nixpkgs_inputs.push(input_name.clone());
+
+        if params.max_age_days == 0 {
             continue;
         }
         let Some(last_mod) = node.locked.as_ref().and_then(|l| l.last_modified) else {
@@ -320,6 +386,7 @@ pub fn check_flake_lock_str(
             continue;
         }
 
+        outcome.stale_inputs.push(input_name.clone());
         let severity = if age_days > params.max_age_days.saturating_mul(2) {
             Severity::High
         } else {
@@ -340,7 +407,7 @@ pub fn check_flake_lock_str(
         });
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 fn is_nixpkgs_input(input_name: &str, node: &FlakeLockNode) -> bool {

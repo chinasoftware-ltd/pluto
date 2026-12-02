@@ -660,16 +660,17 @@ pub async fn run_grype_on_sbom(sbom_json: &str) -> Result<String, AuditError> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrypeIngestOpts {
     pub only_fixed: bool,
+    pub min_severity: Option<Severity>,
 }
 
-/// Parses `grype` JSON output, filters noise, nixpkgs patches, and suppressions, and appends findings.
+/// Parses `grype` JSON output, filters noise, nixpkgs patches, and suppressions, and returns hive indices with fixable CVEs.
 pub fn ingest_grype_json(
     raw_json: &str,
     inventory: &FleetInventory,
     policies: &[SuppressionPolicy],
     opts: GrypeIngestOpts,
     report: &mut AuditReport,
-) -> Result<(), AuditError> {
+) -> Result<BTreeSet<usize>, AuditError> {
     let parsed: GrypeOutput = serde_json::from_str(raw_json).context(ParseJsonSnafu {
         context: "grype output".to_string(),
     })?;
@@ -679,6 +680,7 @@ pub fn ingest_grype_json(
         policies,
         opts,
         filtered_pairs: BTreeSet::new(),
+        fixable_hives: BTreeSet::new(),
         report,
     };
 
@@ -686,7 +688,7 @@ pub fn ingest_grype_json(
         ingestor.ingest_match(m);
     }
 
-    Ok(())
+    Ok(ingestor.fixable_hives)
 }
 
 struct GrypeIngestor<'a> {
@@ -694,6 +696,7 @@ struct GrypeIngestor<'a> {
     policies: &'a [SuppressionPolicy],
     opts: GrypeIngestOpts,
     filtered_pairs: BTreeSet<(String, String, String)>,
+    fixable_hives: BTreeSet<usize>,
     report: &'a mut AuditReport,
 }
 
@@ -750,10 +753,17 @@ impl GrypeIngestor<'_> {
             return;
         }
 
-        let affected_targets =
+        let (affected_targets, affected_hives) =
             self.collect_affected_targets(&record.hosts, &compatible_cpes, &all_ids);
         if affected_targets.is_empty() {
             return;
+        }
+
+        let severity = Severity::from_label(&m.vulnerability.severity);
+        if !m.vulnerability.fix.versions.is_empty()
+            && self.opts.min_severity.is_none_or(|min| severity.meets(min))
+        {
+            self.fixable_hives.extend(affected_hives);
         }
 
         let remediation = if !m.vulnerability.fix.versions.is_empty() {
@@ -771,7 +781,7 @@ impl GrypeIngestor<'_> {
 
         self.report.add_or_merge(AuditFinding {
             id: display_id,
-            severity: Severity::from_label(&m.vulnerability.severity),
+            severity,
             category: FindingCategory::Cve,
             title: format!("{} {}", key.name, key.version),
             detail: m.vulnerability.data_source.clone(),
@@ -785,8 +795,9 @@ impl GrypeIngestor<'_> {
         hosts: &BTreeSet<HostRef>,
         compatible_cpes: &[&str],
         all_ids: &[String],
-    ) -> Vec<String> {
+    ) -> (Vec<String>, BTreeSet<usize>) {
         let mut targets = Vec::new();
+        let mut hives = BTreeSet::new();
         for host in hosts {
             if !compatible_cpes.is_empty()
                 && !compatible_cpes
@@ -804,9 +815,10 @@ impl GrypeIngestor<'_> {
                 self.report.suppressed_count += 1;
             } else {
                 targets.push(host.display.clone());
+                hives.insert(host.hive_index);
             }
         }
-        targets
+        (targets, hives)
     }
 }
 
@@ -1172,16 +1184,17 @@ mod tests {
         }"#;
 
         let mut report = AuditReport::default();
-        ingest_grype_json(
+        let fixable = ingest_grype_json(
             grype_json,
             &inv,
             std::slice::from_ref(&policy),
-            GrypeIngestOpts { only_fixed: false },
+            GrypeIngestOpts::default(),
             &mut report,
         )
         .unwrap();
         report.finalize();
 
+        assert!(fixable.contains(&0));
         assert_eq!(report.patched_cves_filtered, 1);
         assert_eq!(report.suppressed_count, 1);
         assert_eq!(report.findings.len(), 3);
@@ -1196,7 +1209,10 @@ mod tests {
             grype_json,
             &inv,
             std::slice::from_ref(&policy),
-            GrypeIngestOpts { only_fixed: true },
+            GrypeIngestOpts {
+                only_fixed: true,
+                min_severity: None,
+            },
             &mut fixed_only,
         )
         .unwrap();

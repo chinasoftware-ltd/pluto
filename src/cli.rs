@@ -242,6 +242,9 @@ pub struct AuditArgs {
     pub only_fixed: bool,
 
     #[arg(long)]
+    pub fix: bool,
+
+    #[arg(long)]
     pub all_hives: bool,
 
     #[arg(long, value_name = "DAYS")]
@@ -452,6 +455,7 @@ mod tests {
             "--live",
             "--cve",
             "--only-fixed",
+            "--fix",
             "--all-hives",
             "--max-lock-age",
             "14",
@@ -470,6 +474,7 @@ mod tests {
                 assert!(args.live);
                 assert!(args.cve);
                 assert!(args.only_fixed);
+                assert!(args.fix);
                 assert!(args.all_hives);
                 assert_eq!(args.max_lock_age, Some(14));
                 assert_eq!(args.max_generation_age, Some(21));
