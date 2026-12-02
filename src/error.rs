@@ -320,6 +320,15 @@ pub enum OpsError {
     #[snafu(display("refusing to remove host locks without --force"))]
     UnlockRequiresForce,
 
+    #[snafu(display(
+        "local branch '{branch}' is {behind} commit(s) behind '{upstream}' (run 'git pull' or pass --force)"
+    ))]
+    RepoBehindUpstream {
+        branch: String,
+        upstream: String,
+        behind: usize,
+    },
+
     #[snafu(display("host '{host}' is locked by {holder}"))]
     LockHeld { host: String, holder: String },
 }
@@ -328,9 +337,10 @@ impl OpsError {
     /// Returns the CLI exit code for this operation error.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::NoHivesConfigured | Self::InvalidDuration { .. } | Self::UnlockRequiresForce => {
-                2
-            }
+            Self::NoHivesConfigured
+            | Self::InvalidDuration { .. }
+            | Self::UnlockRequiresForce
+            | Self::RepoBehindUpstream { .. } => 2,
             Self::LockHeld { .. } => 3,
         }
     }

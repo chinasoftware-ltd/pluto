@@ -92,12 +92,16 @@ async fn run(cli: Cli) -> Result<(), PlutoError> {
             let flake_ref = &hive_ref.expect("hive resolved").flake_ref;
             diff::run_diff_eval_only(&cli.target, flake_ref).await
         }
+        Command::Apply(args) => {
+            let flake_ref = hive_ref.map(|h| h.flake_ref).unwrap_or_default();
+            apply::confirm_upstream_synced(&cli.target, &flake_ref, args).await?;
+            run_with_bus(&cli, &user_cfg, &flake_ref).await
+        }
         Command::Diff(_)
         | Command::Build(_)
         | Command::Status(_)
         | Command::Locks(_)
         | Command::Exec(_)
-        | Command::Apply(_)
         | Command::Rollback(_)
         | Command::Replay(_) => {
             let flake_ref = hive_ref.map(|h| h.flake_ref).unwrap_or_default();

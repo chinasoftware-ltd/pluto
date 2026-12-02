@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,14 +10,14 @@ use tokio::task::JoinSet;
 
 use crate::activate::{self, ActivateRequest, ActivateStatus};
 use crate::build::{self, BuildContext, BuildMode, BuildPlanItem};
-use crate::cli::{ApplyArgs, OutputMode};
+use crate::cli::{ApplyArgs, OutputMode, TargetArgs};
 use crate::config::{HiveMeta, NodeMeta};
-use crate::error::{ActivateError, PlutoError};
+use crate::error::{ActivateError, OpsError, PlutoError};
 use crate::events::{
     ControlMsg, DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent,
 };
 use crate::eval::{EvalOptions, EvaluatedHost};
-use crate::ops::{OpsContext, resolve_git_rev};
+use crate::ops::{GitUpstreamStatus, OpsContext, check_git_upstream, resolve_git_rev};
 use crate::selector::HostSelector;
 use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget};
 use crate::wave::{
@@ -508,8 +509,122 @@ fn finish_apply_outcome(
     Ok(())
 }
 
+/// Warns and requires confirmation before `pluto apply` if the local branch is behind upstream.
+pub async fn confirm_upstream_synced(
+    target: &TargetArgs,
+    flake_ref: &str,
+    args: &ApplyArgs,
+) -> Result<(), PlutoError> {
+    let Some(status) = check_git_upstream(flake_ref).await else {
+        return Ok(());
+    };
+
+    let no_color = target.no_color
+        || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+        || !io::stderr().is_terminal();
+    eprint!("{}", format_upstream_behind_warning(&status, no_color));
+
+    if args.force {
+        eprintln!("  Proceeding because --force was set.\n");
+        return Ok(());
+    }
+
+    if io::stdin().is_terminal() && target.effective_output() != OutputMode::Json {
+        eprint!("Continue applying anyway? [y/N]: ");
+        let _ = io::stderr().flush();
+        let reply = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).map(|_| line)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+        if is_yes_confirmation(&reply) {
+            eprintln!();
+            return Ok(());
+        }
+        eprintln!("Aborted.");
+        return Err(PlutoError::Aborted);
+    }
+
+    Err(OpsError::RepoBehindUpstream {
+        branch: status.branch,
+        upstream: status.upstream,
+        behind: status.behind,
+    }
+    .into())
+}
+
+/// Formats a warning summarizing commits missing from the local branch compared to upstream.
+pub fn format_upstream_behind_warning(status: &GitUpstreamStatus, no_color: bool) -> String {
+    let mut out = String::new();
+    let badge = if no_color {
+        "!".to_string()
+    } else {
+        "\x1b[33;1m!\x1b[0m".to_string()
+    };
+    let delta = if status.ahead > 0 {
+        format!(
+            "{} commit(s) behind and {} ahead of '{}'",
+            status.behind, status.ahead, status.upstream
+        )
+    } else {
+        format!("{} commit(s) behind '{}'", status.behind, status.upstream)
+    };
+    let _ = writeln!(
+        out,
+        "{badge} Local branch '{}' is {delta} (forgot to git pull?):",
+        status.branch
+    );
+    for commit in &status.missing_commits {
+        let _ = writeln!(out, "    {commit}");
+    }
+    let remaining = status.behind.saturating_sub(status.missing_commits.len());
+    if remaining > 0 {
+        let _ = writeln!(out, "    ... (+{remaining} more)");
+    }
+    let _ = writeln!(out, "  Applying now may revert upstream changes.");
+    out
+}
+
+fn is_yes_confirmation(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 pub(crate) fn current_engineer() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_upstream_behind_warning_and_parses_confirmation() {
+        let status = GitUpstreamStatus {
+            branch: "master".into(),
+            upstream: "origin/master".into(),
+            behind: 7,
+            ahead: 1,
+            missing_commits: vec![
+                "a1b2c3d fix: firewall".into(),
+                "d4e5f6a feat: metrics".into(),
+            ],
+        };
+        let rendered = format_upstream_behind_warning(&status, true);
+        assert!(rendered.contains("Local branch 'master' is 7 commit(s) behind and 1 ahead of 'origin/master'"));
+        assert!(rendered.contains("a1b2c3d fix: firewall"));
+        assert!(rendered.contains("... (+5 more)"));
+        assert!(rendered.contains("Applying now may revert upstream changes."));
+
+        assert!(is_yes_confirmation("y\n"));
+        assert!(is_yes_confirmation("YES "));
+        assert!(!is_yes_confirmation(""));
+        assert!(!is_yes_confirmation("n\n"));
+        assert!(!is_yes_confirmation("nope"));
+    }
 }
