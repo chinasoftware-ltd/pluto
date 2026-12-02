@@ -31,6 +31,7 @@
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
+            nativeCheckInputs = [ pkgs.git pkgs.flock ];
             postInstall = ''
               wrapProgram $out/bin/pluto \
                 --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.nix-eval-jobs ]}
@@ -61,6 +62,7 @@
               pkgs.pkg-config
               pkgs.nix-eval-jobs
               pkgs.grype
+              pkgs.flock
             ];
           };
         }
