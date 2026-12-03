@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 
 use crate::activate::{self, ActivateRequest, ActivateStatus};
 use crate::build::{self, BuildContext, BuildMode, BuildPlanItem};
-use crate::cli::{ApplyArgs, OutputMode, TargetArgs};
+use crate::cli::{ApplyAction, ApplyArgs, OutputMode, TargetArgs};
 use crate::config::{HiveMeta, NodeMeta};
 use crate::error::{ActivateError, OpsError, PlutoError};
 use crate::events::{
@@ -234,8 +234,8 @@ async fn filter_unchanged_hosts(
 
         tasks.spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore not closed");
-            let current = query_current_system(&ssh, &target).await;
-            (name, out_path, current)
+            let systems = query_target_systems(&ssh, &target).await;
+            (name, out_path, systems)
         });
     }
 
@@ -243,7 +243,7 @@ async fn filter_unchanged_hosts(
     let mut to_deploy = Vec::new();
     while let Some(res) = tasks.join_next().await {
         match res {
-            Ok((name, desired, Ok(Some(current)))) if current == desired => {
+            Ok((name, desired, Ok(systems))) if systems.matches_desired(args.action, &desired) => {
                 ctx.events.emit(PlutoEvent::HostPhase {
                     host: name,
                     phase: HostPhase::Skipped,
@@ -287,11 +287,49 @@ async fn filter_unchanged_hosts(
     (plan_items, failures)
 }
 
-async fn query_current_system(ssh: &SshClient, target: &SshTarget) -> Result<Option<String>, String> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TargetSystems {
+    current: Option<String>,
+    profile: Option<String>,
+}
+
+impl TargetSystems {
+    fn parse(stdout: &str) -> Self {
+        let mut out = Self::default();
+        for line in stdout.lines() {
+            if let Some(val) = line.strip_prefix("CUR=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.current = Some(trimmed.to_string());
+                }
+            } else if let Some(val) = line.strip_prefix("PROF=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.profile = Some(trimmed.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn matches_desired(&self, action: ApplyAction, desired: &str) -> bool {
+        match action {
+            ApplyAction::Switch => {
+                self.current.as_deref() == Some(desired)
+                    && self.profile.as_deref() == Some(desired)
+            }
+            ApplyAction::Test | ApplyAction::DryRun => self.current.as_deref() == Some(desired),
+            // profile alone cannot prove the bootloader entry was installed cleanly
+            ApplyAction::Boot => false,
+        }
+    }
+}
+
+async fn query_target_systems(ssh: &SshClient, target: &SshTarget) -> Result<TargetSystems, String> {
     let out = ssh
         .run(
             target,
-            "readlink -f /run/current-system 2>/dev/null || true",
+            "printf 'CUR=%s\\nPROF=%s\\n' \"$(readlink -f /run/current-system 2>/dev/null || true)\" \"$(readlink -f /nix/var/nix/profiles/system 2>/dev/null || true)\"",
             SshExecOpts {
                 mode: SshMode::Multiplexed,
                 timeout: Some(Duration::from_secs(20)),
@@ -302,14 +340,14 @@ async fn query_current_system(ssh: &SshClient, target: &SshTarget) -> Result<Opt
         .await
         .map_err(|e| e.to_string())?;
     if out.exit_code != 0 {
-        return Err(out.stderr.trim().to_string());
+        let stderr = out.stderr.trim();
+        return Err(if stderr.is_empty() {
+            format!("target system probe exited with {}", out.exit_code)
+        } else {
+            stderr.to_string()
+        });
     }
-    let trimmed = out.stdout.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
-    }
+    Ok(TargetSystems::parse(&out.stdout))
 }
 
 async fn emit_failed_build_logs(
@@ -358,7 +396,7 @@ struct HostApplyRunner {
     events: EventSender,
     lock_info: LockInfo,
     run_id: String,
-    action: crate::cli::ApplyAction,
+    action: ApplyAction,
     no_rollback: bool,
 }
 
@@ -528,7 +566,7 @@ fn validate_rollback_windows(
     node_meta: &BTreeMap<String, NodeMeta>,
     args: &ApplyArgs,
 ) -> Result<(), PlutoError> {
-    if args.no_rollback || args.action == crate::cli::ApplyAction::Boot {
+    if args.no_rollback || matches!(args.action, ApplyAction::Boot | ApplyAction::DryRun) {
         return Ok(());
     }
     for item in plan_items {
@@ -617,7 +655,13 @@ pub async fn confirm_upstream_synced(
     let no_color = target.no_color
         || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
         || !io::stderr().is_terminal();
-    eprint!("{}", format_upstream_behind_warning(&status, no_color));
+    let dry_run = args.action == ApplyAction::DryRun;
+    eprint!("{}", format_upstream_behind_warning(&status, no_color, dry_run));
+
+    if dry_run {
+        eprintln!();
+        return Ok(());
+    }
 
     if args.force {
         eprintln!("  Proceeding because --force was set.\n");
@@ -653,7 +697,11 @@ pub async fn confirm_upstream_synced(
 }
 
 /// Formats a warning summarizing commits missing from the local branch compared to upstream.
-pub fn format_upstream_behind_warning(status: &GitUpstreamStatus, no_color: bool) -> String {
+pub fn format_upstream_behind_warning(
+    status: &GitUpstreamStatus,
+    no_color: bool,
+    dry_run: bool,
+) -> String {
     let mut out = String::new();
     let badge = if no_color {
         "!".to_string()
@@ -680,7 +728,14 @@ pub fn format_upstream_behind_warning(status: &GitUpstreamStatus, no_color: bool
     if remaining > 0 {
         let _ = writeln!(out, "    ... (+{remaining} more)");
     }
-    let _ = writeln!(out, "  Applying now may revert upstream changes.");
+    if dry_run {
+        let _ = writeln!(
+            out,
+            "  Dry-run will preview this outdated state (no hosts will be modified)."
+        );
+    } else {
+        let _ = writeln!(out, "  Applying now may revert upstream changes.");
+    }
     out
 }
 
@@ -710,11 +765,15 @@ mod tests {
                 "d4e5f6a feat: metrics".into(),
             ],
         };
-        let rendered = format_upstream_behind_warning(&status, true);
+        let rendered = format_upstream_behind_warning(&status, true, false);
         assert!(rendered.contains("Local branch 'master' is 7 commit(s) behind and 1 ahead of 'origin/master'"));
         assert!(rendered.contains("a1b2c3d fix: firewall"));
         assert!(rendered.contains("... (+5 more)"));
         assert!(rendered.contains("Applying now may revert upstream changes."));
+
+        let dry_rendered = format_upstream_behind_warning(&status, true, true);
+        assert!(dry_rendered.contains("Dry-run will preview this outdated state"));
+        assert!(!dry_rendered.contains("revert upstream changes"));
 
         assert!(is_yes_confirmation("y\n"));
         assert!(is_yes_confirmation("YES "));
@@ -819,5 +878,94 @@ mod tests {
             }
         }
         assert!(saw_h2_aborted);
+    }
+
+    #[test]
+    fn target_systems_match_per_apply_action() {
+        let same = TargetSystems::parse("CUR=/nix/store/new\nPROF=/nix/store/new\n");
+        assert!(same.matches_desired(ApplyAction::Switch, "/nix/store/new"));
+        assert!(same.matches_desired(ApplyAction::Test, "/nix/store/new"));
+        assert!(!same.matches_desired(ApplyAction::Boot, "/nix/store/new"));
+        assert!(same.matches_desired(ApplyAction::DryRun, "/nix/store/new"));
+
+        let after_test = TargetSystems::parse("CUR=/nix/store/new\nPROF=/nix/store/old\n");
+        assert!(!after_test.matches_desired(ApplyAction::Switch, "/nix/store/new"));
+        assert!(after_test.matches_desired(ApplyAction::Test, "/nix/store/new"));
+        assert!(!after_test.matches_desired(ApplyAction::Boot, "/nix/store/new"));
+        assert!(after_test.matches_desired(ApplyAction::DryRun, "/nix/store/new"));
+
+        let after_boot = TargetSystems::parse("CUR=/nix/store/old\nPROF=/nix/store/new\n");
+        assert!(!after_boot.matches_desired(ApplyAction::Switch, "/nix/store/new"));
+        assert!(!after_boot.matches_desired(ApplyAction::Test, "/nix/store/new"));
+        assert!(!after_boot.matches_desired(ApplyAction::Boot, "/nix/store/new"));
+        assert!(!after_boot.matches_desired(ApplyAction::DryRun, "/nix/store/new"));
+
+        let empty = TargetSystems::parse("CUR=\nPROF=\n");
+        assert!(!empty.matches_desired(ApplyAction::Switch, "/nix/store/new"));
+        assert!(!empty.matches_desired(ApplyAction::Boot, "/nix/store/new"));
+    }
+
+    #[test]
+    fn validate_rollback_windows_skips_boot_and_dry_run() {
+        use crate::config::{MagicRollbackConfig, NodeAuditConfig};
+
+        let mut node_meta = BTreeMap::new();
+        node_meta.insert(
+            "h1".to_string(),
+            NodeMeta {
+                enable: true,
+                host: "127.0.0.1".to_string(),
+                user: None,
+                port: None,
+                proxy_jump: None,
+                ssh_opts: Vec::new(),
+                tags: Vec::new(),
+                wave: 1,
+                build_local: None,
+                build_on_target: false,
+                system: "x86_64-linux".to_string(),
+                attic: None,
+                magic_rollback: MagicRollbackConfig {
+                    enable: true,
+                    confirm_timeout_secs: 5,
+                    soak_secs: 10,
+                },
+                watch_units: Vec::new(),
+                checks: BTreeMap::new(),
+                audit: NodeAuditConfig::default(),
+            },
+        );
+        let plan_items = vec![BuildPlanItem {
+            host: "h1".to_string(),
+            drv_path: "/nix/store/a.drv".to_string(),
+            out_path: "/nix/store/a".to_string(),
+            system: "x86_64-linux".to_string(),
+            mode: BuildMode::LocalDirect,
+            target: SshTarget {
+                name: "h1".to_string(),
+                host: "127.0.0.1".to_string(),
+                user: None,
+                port: None,
+                proxy_jump: None,
+                ssh_opts: Vec::new(),
+            },
+        }];
+
+        let make_args = |action| ApplyArgs {
+            action,
+            concurrency: None,
+            canary: None,
+            batch_size: None,
+            max_failures: None,
+            pause_between_waves: false,
+            force: false,
+            no_rollback: false,
+            fail_fast: false,
+        };
+
+        assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Switch)).is_err());
+        assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Test)).is_err());
+        assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Boot)).is_ok());
+        assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::DryRun)).is_ok());
     }
 }

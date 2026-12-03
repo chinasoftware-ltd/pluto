@@ -157,7 +157,8 @@ pub struct BuildArgs {
 /// Arguments for `pluto apply`.
 #[derive(Debug, Clone, Args)]
 pub struct ApplyArgs {
-    #[arg(long, value_enum, default_value_t = ApplyAction::Switch)]
+    /// Activation mode (`switch`, `test`, `boot`, or `dry` / `dry-run`).
+    #[arg(value_enum, default_value_t = ApplyAction::Switch, value_name = "MODE")]
     pub action: ApplyAction,
 
     #[arg(long)]
@@ -185,12 +186,18 @@ pub struct ApplyArgs {
     pub fail_fast: bool,
 }
 
-/// NixOS activation action performed during `pluto apply`.
+/// NixOS activation mode performed during `pluto apply`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ApplyAction {
+    /// Activate now and update the default boot entry.
     Switch,
+    /// Activate now without updating the boot entry.
     Test,
+    /// Update the default boot entry without activating now.
     Boot,
+    /// Build, copy, and run dry-activate without modifying hosts (alias: dry-run).
+    #[value(name = "dry", alias = "dry-run")]
+    DryRun,
 }
 
 /// Arguments for `pluto rollback`.
@@ -371,11 +378,53 @@ mod tests {
     }
 
     #[test]
-    fn parses_apply_flags() {
+    fn parses_apply_modes_and_flags() {
+        let default_apply = Cli::try_parse_from(["pluto", "apply", "--on", "nuc-01"]).unwrap();
+        assert_eq!(default_apply.target.on, vec!["nuc-01"]);
+        assert!(matches!(
+            default_apply.command,
+            Command::Apply(ApplyArgs {
+                action: ApplyAction::Switch,
+                ..
+            })
+        ));
+
+        for (raw, expected) in [
+            ("switch", ApplyAction::Switch),
+            ("test", ApplyAction::Test),
+            ("boot", ApplyAction::Boot),
+            ("dry", ApplyAction::DryRun),
+            ("dry-run", ApplyAction::DryRun),
+        ] {
+            let after = Cli::try_parse_from(["pluto", "apply", raw, "--on", "nuc-01", "--force"])
+                .unwrap();
+            assert_eq!(after.target.on, vec!["nuc-01"]);
+            match after.command {
+                Command::Apply(args) => {
+                    assert_eq!(args.action, expected);
+                    assert!(args.force);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+
+            let before = Cli::try_parse_from(["pluto", "apply", "--on", "nuc-01", raw, "--force"])
+                .unwrap();
+            assert_eq!(before.target.on, vec!["nuc-01"]);
+            match before.command {
+                Command::Apply(args) => {
+                    assert_eq!(args.action, expected);
+                    assert!(args.force);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["pluto", "apply", "invalid-mode"]).is_err());
+        assert!(Cli::try_parse_from(["pluto", "apply", "--action", "test"]).is_err());
+
         let cli = Cli::try_parse_from([
             "pluto",
             "apply",
-            "--action",
             "test",
             "--concurrency",
             "8",

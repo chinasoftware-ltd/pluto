@@ -404,7 +404,10 @@ pub fn host_reboot_flag(host: &HostView) -> bool {
     if host.diff.as_ref().is_some_and(|d| d.reboot_required) {
         return true;
     }
-    host.detail.as_deref() == Some("reboot required")
+    matches!(
+        host.detail.as_deref(),
+        Some("reboot required" | "test active, reboot required" | "boot updated, reboot required")
+    )
 }
 
 /// Renders the interactive `pluto status` table view in the top pane.
@@ -610,5 +613,46 @@ fn format_checks_span<'a>(host: &HostView, theme: &Theme) -> Span<'a> {
         Span::styled(text, theme.ok)
     } else {
         Span::styled(text, theme.err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::events::{EventEnvelope, PlutoEvent};
+
+    #[test]
+    fn host_reboot_flag_recognizes_all_mode_reboot_details() {
+        let mut state = AppState::default();
+        let now = Utc::now();
+        for (host, detail, expected) in [
+            ("h1", Some("reboot required"), true),
+            ("h2", Some("test active, reboot required"), true),
+            ("h3", Some("boot updated, reboot required"), true),
+            ("h4", Some("test active"), false),
+            ("h5", Some("boot updated"), false),
+            ("h6", None, false),
+        ] {
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostDiscovered {
+                    host: host.to_string(),
+                    wave: 1,
+                    arch: "x86_64-linux".to_string(),
+                    build_on_target: false,
+                },
+            });
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostPhase {
+                    host: host.to_string(),
+                    phase: HostPhase::Done,
+                    detail: detail.map(ToString::to_string),
+                },
+            });
+            assert_eq!(host_reboot_flag(&state.hosts[host]), expected, "host {host}");
+        }
     }
 }

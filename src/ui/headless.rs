@@ -515,6 +515,14 @@ pub fn format_apply_summary(state: &AppState, no_color: bool) -> String {
     let name_w = state.hosts.keys().map(String::len).max().unwrap_or(0);
     for host in state.hosts.values() {
         let _ = writeln!(out, "{}", format_apply_line(host, name_w, no_color));
+        if host.phase == HostPhase::Done
+            && let Some(diff) = &host.diff
+            && !diff.raw_diff.is_empty()
+        {
+            for line in diff.raw_diff.lines() {
+                let _ = writeln!(out, "      {line}");
+            }
+        }
     }
     append_summary_errors(&mut out, state, no_color);
     out
@@ -524,21 +532,24 @@ fn format_apply_line(host: &HostView, name_w: usize, no_color: bool) -> String {
     let padded = format!("{:<name_w$}", host.name);
     let host_label = colorize(&padded, "1", no_color);
     let checks_part = format_apply_checks(host, no_color);
-    let reboot_part = if host.detail.as_deref() == Some("reboot required") {
-        format!(" {}", colorize("(reboot needed)", "33", no_color))
-    } else {
-        String::new()
-    };
 
     match host.phase {
-        HostPhase::Done => format!(
-            "  {} {}  {}{}{}",
-            colorize("✓", "32;1", no_color),
-            host_label,
-            colorize("done", "32", no_color),
-            checks_part,
-            reboot_part,
-        ),
+        HostPhase::Done => {
+            let (status_label, reboot_needed) = done_status_and_reboot(host);
+            let reboot_part = if reboot_needed {
+                format!(" {}", colorize("(reboot needed)", "33", no_color))
+            } else {
+                String::new()
+            };
+            format!(
+                "  {} {}  {}{}{}",
+                colorize("✓", "32;1", no_color),
+                host_label,
+                colorize(status_label, "32", no_color),
+                checks_part,
+                reboot_part,
+            )
+        }
         HostPhase::Skipped => format!(
             "  {} {}  {}",
             colorize("=", "90", no_color),
@@ -571,6 +582,26 @@ fn format_apply_line(host: &HostView, name_w: usize, no_color: bool) -> String {
             host_label,
             colorize(&format!("{other:?}").to_ascii_lowercase(), "90", no_color),
         ),
+    }
+}
+
+fn done_status_and_reboot(host: &HostView) -> (&'static str, bool) {
+    if let Some(diff) = &host.diff {
+        let label = if diff.raw_diff.is_empty() {
+            "dry-run (no unit changes)"
+        } else {
+            "dry-run"
+        };
+        return (label, diff.reboot_required);
+    }
+    match host.detail.as_deref() {
+        Some("dry-run") => ("dry-run", false),
+        Some("boot updated") => ("boot updated", false),
+        Some("boot updated, reboot required") => ("boot updated", true),
+        Some("test active") => ("test active", false),
+        Some("test active, reboot required") => ("test active", true),
+        Some("reboot required") => ("done", true),
+        _ => ("done", false),
     }
 }
 
@@ -889,6 +920,85 @@ mod tests {
         let multi_summary = format_apply_summary(&state, true);
         assert_eq!(multi_summary.matches("check 'unit-a' failed").count(), 1);
         assert_eq!(multi_summary.matches("check 'unit-b' failed").count(), 1);
+    }
+
+    #[test]
+    fn formats_apply_summary_for_dry_run_test_and_boot_modes() {
+        let mut state = AppState {
+            mode: Some(DeployMode::Apply),
+            duration_ms: Some(900),
+            ..AppState::default()
+        };
+        let now = Utc::now();
+        for name in ["dry-1", "dry-2", "test-1", "boot-1"] {
+            state.apply(&EventEnvelope {
+                ts: now,
+                event: PlutoEvent::HostDiscovered {
+                    host: name.to_string(),
+                    wave: 1,
+                    arch: "x86_64-linux".to_string(),
+                    build_on_target: false,
+                },
+            });
+        }
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiff {
+                host: "dry-1".to_string(),
+                reboot_required: true,
+                summary: "dry-activate".to_string(),
+                raw_diff: "would reload the following units: dbus.service\nwould restart the following units: nginx.service".to_string(),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "dry-1".to_string(),
+                phase: HostPhase::Done,
+                detail: Some("dry-run".to_string()),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostDiff {
+                host: "dry-2".to_string(),
+                reboot_required: false,
+                summary: "dry-activate: no unit changes".to_string(),
+                raw_diff: String::new(),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "dry-2".to_string(),
+                phase: HostPhase::Done,
+                detail: Some("dry-run".to_string()),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "test-1".to_string(),
+                phase: HostPhase::Done,
+                detail: Some("test active".to_string()),
+            },
+        });
+        state.apply(&EventEnvelope {
+            ts: now,
+            event: PlutoEvent::HostPhase {
+                host: "boot-1".to_string(),
+                phase: HostPhase::Done,
+                detail: Some("boot updated, reboot required".to_string()),
+            },
+        });
+
+        let summary = format_apply_summary(&state, true);
+        assert!(summary.contains("✓ dry-1   dry-run (reboot needed)"));
+        assert!(summary.contains("      would reload the following units: dbus.service"));
+        assert!(summary.contains("      would restart the following units: nginx.service"));
+        assert!(summary.contains("✓ dry-2   dry-run (no unit changes)"));
+        assert!(summary.contains("✓ test-1  test active"));
+        assert!(summary.contains("✓ boot-1  boot updated (reboot needed)"));
     }
 
     #[test]

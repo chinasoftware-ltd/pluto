@@ -28,6 +28,7 @@ const CHECK_AND_COMMIT_BUDGET_SECS: u64 = 7;
 const MIN_CHECK_BUDGET_SECS: u64 = 5;
 const PROFILE_SET_TIMEOUT_SECS: u64 = 60;
 const BOOT_INSTALL_TIMEOUT_SECS: u64 = 300;
+const DRY_ACTIVATE_TIMEOUT_SECS: u64 = 120;
 const BOOT_STEP_WORST_SECS: u64 = PROFILE_SET_TIMEOUT_SECS + BOOT_INSTALL_TIMEOUT_SECS + 15;
 const NO_ROLLBACK_SSH_TIMEOUT_SECS: u64 = 1_800;
 const RECOVERY_POLL_SECS: u64 = if cfg!(test) { 1 } else { 30 };
@@ -1401,6 +1402,10 @@ async fn activate_host_inner(
         events,
     };
 
+    if req.action == ApplyAction::DryRun {
+        return session.activate_dry_run().await;
+    }
+
     if req.action == ApplyAction::Boot {
         return session.activate_boot_only().await;
     }
@@ -1465,7 +1470,9 @@ async fn run_preflight(
         );
     }
 
-    if req.action != ApplyAction::Test && info.boot_avail_kib < MIN_BOOT_FREE_KIB {
+    if !matches!(req.action, ApplyAction::Test | ApplyAction::DryRun)
+        && info.boot_avail_kib < MIN_BOOT_FREE_KIB
+    {
         return Err(ActivateError::InsufficientBootSpace {
             host: req.host_name.clone(),
             avail_kib: info.boot_avail_kib,
@@ -1575,6 +1582,89 @@ impl ActivateSession<'_> {
         self.req.rollback_cfg.confirm_timeout_secs.max(60)
     }
 
+    async fn activate_dry_run(&self) -> Result<ActivateOutcome, ActivateError> {
+        self.events.emit(PlutoEvent::HostPhase {
+            host: self.req.host_name.clone(),
+            phase: HostPhase::Activating,
+            detail: Some("dry-activating configuration".to_string()),
+        });
+
+        let dry_cmd = format!(
+            "{}/bin/switch-to-configuration dry-activate",
+            shell_quote(&self.req.new_system)
+        );
+        let cmd = format!(
+            "export PATH={path} LC_ALL=C; {bounded}",
+            path = shell_quote(&self.path_env),
+            bounded = bounded_cmd(DRY_ACTIVATE_TIMEOUT_SECS, &dry_cmd),
+        );
+        let out = self
+            .ssh
+            .run_privileged(
+                &self.req.target,
+                &cmd,
+                SshExecOpts {
+                    mode: SshMode::Multiplexed,
+                    timeout: Some(Duration::from_secs(DRY_ACTIVATE_TIMEOUT_SECS + 15)),
+                    stream_logs: true,
+                    privileged: true,
+                },
+            )
+            .await?;
+
+        if out.exit_code != 0 {
+            let detail = if out.exit_code == 124 {
+                format!(
+                    "switch-to-configuration dry-activate timed out after {DRY_ACTIVATE_TIMEOUT_SECS}s"
+                )
+            } else {
+                let line = extract_meaningful_failure_line(&out.stderr)
+                    .or_else(|| extract_meaningful_failure_line(&out.stdout));
+                match line {
+                    Some(line) => format!(
+                        "switch-to-configuration dry-activate exited with {}: {line}",
+                        out.exit_code
+                    ),
+                    None => format!(
+                        "switch-to-configuration dry-activate exited with {}",
+                        out.exit_code
+                    ),
+                }
+            };
+            return Err(ActivateError::ActivationFailed {
+                host: self.req.host_name.clone(),
+                detail,
+            });
+        }
+
+        let raw_diff = collect_dry_activate_lines(&out.stdout, &out.stderr);
+        let summary = if raw_diff.is_empty() {
+            "dry-activate: no unit changes".to_string()
+        } else {
+            "dry-activate".to_string()
+        };
+        let reboot_required =
+            check_reboot_required(self.ssh, &self.req.target, &self.req.new_system).await;
+        self.events.emit(PlutoEvent::HostDiff {
+            host: self.req.host_name.clone(),
+            reboot_required,
+            summary,
+            raw_diff,
+        });
+        let detail = done_detail(ApplyAction::DryRun, reboot_required);
+        self.events.emit(PlutoEvent::HostPhase {
+            host: self.req.host_name.clone(),
+            phase: HostPhase::Done,
+            detail: detail.clone(),
+        });
+        Ok(ActivateOutcome {
+            status: ActivateStatus::Committed,
+            previous_system: self.preflight.current_system.clone(),
+            reboot_required,
+            detail,
+        })
+    }
+
     async fn activate_boot_only(&self) -> Result<ActivateOutcome, ActivateError> {
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
@@ -1669,7 +1759,7 @@ impl ActivateSession<'_> {
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
             phase: HostPhase::Done,
-            detail: Some("boot updated".to_string()),
+            detail: done_detail(ApplyAction::Boot, reboot_required),
         });
         Ok(ActivateOutcome {
             status: ActivateStatus::Committed,
@@ -1850,16 +1940,7 @@ impl ActivateSession<'_> {
             detail: Some("activating without watchdog".to_string()),
         });
 
-        run_managed_activation(
-            self.ssh,
-            self.req,
-            &self.paths,
-            &self.path_env,
-            None,
-            self.req.action,
-        )
-        .await?;
-
+        // register the generation in the system profile before switch updates bootloader entries
         if self.req.action == ApplyAction::Switch {
             let set_cmd = format!(
                 "export PATH={path}; nix-env -p {} --set {}",
@@ -1888,6 +1969,16 @@ impl ActivateSession<'_> {
             }
         }
 
+        run_managed_activation(
+            self.ssh,
+            self.req,
+            &self.paths,
+            &self.path_env,
+            None,
+            self.req.action,
+        )
+        .await?;
+
         if let Err(reason) =
             verify_post_activation(self.ssh, self.req, &self.preflight.baseline, self.events).await
         {
@@ -1902,7 +1993,7 @@ impl ActivateSession<'_> {
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
             phase: HostPhase::Done,
-            detail: None,
+            detail: done_detail(self.req.action, reboot_required),
         });
         Ok(ActivateOutcome {
             status: ActivateStatus::Committed,
@@ -1951,10 +2042,15 @@ impl ActivateSession<'_> {
             return self.handle_failure_and_rollback(reason, false).await;
         }
 
+        let finalizing_detail = if self.req.action == ApplyAction::Switch {
+            "committing boot generation"
+        } else {
+            "confirming test activation"
+        };
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
             phase: HostPhase::Finalizing,
-            detail: Some("committing boot generation".to_string()),
+            detail: Some(finalizing_detail.to_string()),
         });
 
         self.commit_activation().await
@@ -2283,11 +2379,7 @@ impl ActivateSession<'_> {
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
             phase: HostPhase::Done,
-            detail: if reboot_required {
-                Some("reboot required".to_string())
-            } else {
-                None
-            },
+            detail: done_detail(self.req.action, reboot_required),
         });
         Ok(ActivateOutcome {
             status: ActivateStatus::Committed,
@@ -2908,6 +3000,31 @@ async fn read_lock_held_error(
     }
 }
 
+fn done_detail(action: ApplyAction, reboot_required: bool) -> Option<String> {
+    match (action, reboot_required) {
+        (ApplyAction::Switch, true) => Some("reboot required".to_string()),
+        (ApplyAction::Switch, false) => None,
+        (ApplyAction::Test, true) => Some("test active, reboot required".to_string()),
+        (ApplyAction::Test, false) => Some("test active".to_string()),
+        (ApplyAction::Boot, true) => Some("boot updated, reboot required".to_string()),
+        (ApplyAction::Boot, false) => Some("boot updated".to_string()),
+        (ApplyAction::DryRun, _) => Some("dry-run".to_string()),
+    }
+}
+
+fn collect_dry_activate_lines(stdout: &str, stderr: &str) -> String {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim_end)
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty() && trimmed != "would activate the configuration..."
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn run_managed_activation(
     ssh: &SshClient,
     req: &ActivateRequest,
@@ -2920,6 +3037,7 @@ async fn run_managed_activation(
         ApplyAction::Switch => "switch",
         ApplyAction::Test => "test",
         ApplyAction::Boot => "boot",
+        ApplyAction::DryRun => "dry-activate",
     };
 
     let cmd = build_managed_activation_cmd_with_path(
@@ -4740,6 +4858,7 @@ esac
             .unwrap_err();
         assert!(err.to_string().contains("code=killed, status=15/TERM"));
         assert!(!Path::new(&paths.lock_path).exists());
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.new_sys);
 
         fs::write(&harness.activate_active_flag, "").unwrap();
         let err_active = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
@@ -4875,6 +4994,200 @@ esac
         assert!(detail.contains("controller retry succeeded"));
         assert_eq!(harness.invocation_count(), 2);
         assert!(!Path::new(&paths.rolledback_ok).exists());
+        assert!(!Path::new(&paths.lock_path).exists());
+    }
+
+    #[tokio::test]
+    async fn e2e_dry_run_executes_dry_activate_without_mutating_host_or_lock() {
+        let harness = ShellHarness::new(
+            "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"; exit 0",
+            concat!(
+                "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"\n",
+                "echo 'would activate the configuration...' >&2\n",
+                "echo 'would reload the following units: dbus.service' >&2\n",
+                "echo 'would restart the following units: nginx.service' >&2\n",
+                "exit 0\n",
+            ),
+        );
+        let tx_id = sanitize_tx_id("run-e2e-dry-01");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+
+        let (tx, mut rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("dry-01", &harness.new_sys, ApplyAction::DryRun, false);
+
+        tx.emit(PlutoEvent::RunStarted {
+            run_id: req.run_id.clone(),
+            hive: "lab".to_string(),
+            git_rev: "deadbeef".to_string(),
+            mode: DeployMode::Apply,
+        });
+        tx.emit(PlutoEvent::HostDiscovered {
+            host: req.host_name.clone(),
+            wave: 1,
+            arch: "x86_64-linux".to_string(),
+            build_on_target: false,
+        });
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::Committed);
+        assert_eq!(outcome.detail.as_deref(), Some("dry-run"));
+        assert_eq!(
+            fs::read_to_string(&harness.invocations_file).unwrap().trim(),
+            "new dry-activate"
+        );
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.prev_sys);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert!(!Path::new(&paths.lock_path).exists());
+        assert!(!Path::new(&paths.confirmed).exists());
+        assert!(!harness.watchdog_active_flag.exists());
+
+        let quiet_harness = ShellHarness::new(
+            "exit 0",
+            "echo 'would activate the configuration...' >&2; exit 0",
+        );
+        let quiet_tx_id = sanitize_tx_id("run-e2e-dry-quiet");
+        let quiet_ssh =
+            SshClient::with_sh_script(quiet_harness.write_fake_ssh(""), Some(tx.clone())).unwrap();
+        let quiet_req =
+            sample_request("dry-02", &quiet_harness.new_sys, ApplyAction::DryRun, false);
+        tx.emit(PlutoEvent::HostDiscovered {
+            host: quiet_req.host_name.clone(),
+            wave: 1,
+            arch: "x86_64-linux".to_string(),
+            build_on_target: false,
+        });
+        activate_host_with_env(&quiet_ssh, &quiet_req, &tx, quiet_harness.env(&quiet_tx_id))
+            .await
+            .unwrap();
+
+        drop(quiet_ssh);
+        drop(ssh);
+        drop(tx);
+        let events = drain_events(&mut rx).await;
+        let mut state = AppState::default();
+        for env in &events {
+            state.apply(env);
+        }
+        let summary = format_apply_summary(&state, true);
+        assert!(summary.contains("✓ dry-01  dry-run"));
+        assert!(summary.contains("would restart the following units: nginx.service"));
+        assert!(!summary.contains("would activate the configuration..."));
+        assert!(summary.contains("✓ dry-02  dry-run (no unit changes)"));
+    }
+
+    #[tokio::test]
+    async fn e2e_dry_run_failure_emits_failed_phase_without_lock_or_rollback() {
+        let harness = ShellHarness::new(
+            "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"; exit 0",
+            "echo 'error: invalid unit file' >&2; exit 2",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-dry-02");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+
+        let (tx, mut rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("dry-02", &harness.new_sys, ApplyAction::DryRun, false);
+
+        let err = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dry-activate exited with 2"));
+        assert!(err.to_string().contains("invalid unit file"));
+        assert_eq!(harness.invocation_count(), 0);
+        assert!(!Path::new(&paths.lock_path).exists());
+        assert!(!harness.watchdog_active_flag.exists());
+
+        drop(ssh);
+        drop(tx);
+        let events = drain_events(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            PlutoEvent::HostPhase {
+                host,
+                phase: HostPhase::Failed,
+                detail: Some(d),
+            } if host == "dry-02" && d.contains("dry-activate exited with 2")
+        )));
+    }
+
+    #[tokio::test]
+    async fn e2e_apply_test_activates_without_updating_profile() {
+        let harness = ShellHarness::new(
+            "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"; exit 0",
+            "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; exit 0",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-test-01");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+
+        let (tx, mut rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("test-01", &harness.new_sys, ApplyAction::Test, false);
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::Committed);
+        assert_eq!(
+            fs::read_to_string(&harness.invocations_file).unwrap().trim(),
+            "new test"
+        );
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.new_sys);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert!(!Path::new(&paths.confirmed).exists());
+        assert!(!Path::new(&paths.lock_path).exists());
+
+        drop(ssh);
+        drop(tx);
+        let events = drain_events(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            PlutoEvent::HostPhase {
+                host,
+                phase: HostPhase::Done,
+                detail: Some(d),
+            } if host == "test-01" && d == "test active"
+        )));
+    }
+
+    #[tokio::test]
+    async fn e2e_no_rollback_switch_sets_profile_before_activating() {
+        let dir_guard = TempDir::new().unwrap();
+        let seen_profile = dir_guard.path().join("seen-profile");
+        let harness = ShellHarness::new(
+            "exit 0",
+            &format!(
+                concat!(
+                    "readlink -f \"$(dirname \"$CUR_LINK\")/system-profile\" > {seen}\n",
+                    "ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"\n",
+                    "exit 0\n",
+                ),
+                seen = shell_quote(seen_profile.to_str().unwrap()),
+            ),
+        );
+        let tx_id = sanitize_tx_id("run-e2e-norb-switch");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("norb-01", &harness.new_sys, ApplyAction::Switch, true);
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::Committed);
+        assert_eq!(
+            fs::read_to_string(&seen_profile).unwrap().trim(),
+            harness.new_sys.to_str().unwrap()
+        );
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.new_sys);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.new_sys);
         assert!(!Path::new(&paths.lock_path).exists());
     }
 }
