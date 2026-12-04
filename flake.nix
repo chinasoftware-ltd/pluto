@@ -244,6 +244,32 @@
               { maxFailures = "bad"; }
             ];
 
+          rollbackTestBase = { ... }: {
+            nixpkgs.hostPlatform = "x86_64-linux";
+            system.stateVersion = "25.05";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+          };
+
+          newRollbackOptionCheck = builtins.tryEval (mkHive {
+            meta.nixpkgs = nixpkgs;
+            good-host = {
+              imports = [ rollbackTestBase ];
+              deployment.magicRollback.activateTimeoutSecs = 60;
+            };
+          }).nodeMeta.good-host.magicRollback;
+
+          oldRollbackOptionCheck = builtins.tryEval (mkHive {
+            meta.nixpkgs = nixpkgs;
+            bad-host = {
+              imports = [ rollbackTestBase ];
+              deployment.magicRollback.confirmTimeoutSecs = 60;
+            };
+          }).nodeMeta.bad-host.magicRollback;
+
           expectedRev = self.rev or self.dirtyRev or "dirty";
 
           assertions = [
@@ -268,7 +294,8 @@
 
             (multiHive.nodeMeta.raspi-01.system == "aarch64-linux")
             (multiHive.nodeMeta.raspi-01.buildOnTarget == true)
-            (multiHive.nodeMeta.raspi-01.magicRollback.confirmTimeoutSecs == 120)
+            (multiHive.nodeMeta.raspi-01.magicRollback.activateTimeoutSecs == 180)
+            (multiHive.nodeMeta.nuc-01.magicRollback.activateTimeoutSecs == 120)
             (multiHive.nodeMeta.raspi-01.wave == 0)
             (multiHive.nodeMeta.raspi-01.user == null)
             (multiHive.nodeMeta.raspi-01.port == null)
@@ -326,6 +353,8 @@
 
             (!typoCheck.success)
             (!rolloutTypoCheck.success)
+            (newRollbackOptionCheck.success && newRollbackOptionCheck.value.activateTimeoutSecs == 60)
+            (!oldRollbackOptionCheck.success)
             (lib.all (c: !c.success) rolloutInvalidChecks)
           ];
 

@@ -451,10 +451,10 @@ pub struct NodeAtticConfig {
 
 /// Per-host magic rollback configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MagicRollbackConfig {
     pub enable: bool,
-    pub confirm_timeout_secs: u64,
+    pub activate_timeout_secs: u64,
     pub soak_secs: u64,
 }
 
@@ -692,7 +692,7 @@ office = "/opt/hives/office-local"
                 "buildOnTarget": false,
                 "system": "x86_64-linux",
                 "attic": { "substituter": "https://attic.internal/fleet", "publicKey": null },
-                "magicRollback": { "enable": true, "confirmTimeoutSecs": 60, "soakSecs": 10 },
+                "magicRollback": { "enable": true, "activateTimeoutSecs": 120, "soakSecs": 10 },
                 "watchUnits": ["my-api.service"],
                 "checks": {
                     "api-ready": {
@@ -713,5 +713,16 @@ office = "/opt/hives/office-local"
         assert_eq!(node.wave, 0);
         assert_eq!(node.checks["api-ready"].kind, CheckKind::Http);
         assert_eq!(node.checks["api-ready"].origin, CheckOrigin::Remote);
+
+        assert!(
+            serde_json::from_str::<MagicRollbackConfig>(
+                r#"{ "enable": true, "activateTimeoutSecs": 120, "confirmTimeoutSecs": 60, "soakSecs": 10 }"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<MagicRollbackConfig>(r#"{ "enable": true, "soakSecs": 10 }"#)
+                .is_err()
+        );
     }
 }

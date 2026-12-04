@@ -151,7 +151,7 @@ mod tests {
             attic: None,
             magic_rollback: MagicRollbackConfig {
                 enable: true,
-                confirm_timeout_secs: 60,
+                activate_timeout_secs: 120,
                 soak_secs: 10,
             },
             watch_units: Vec::new(),

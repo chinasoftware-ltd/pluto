@@ -94,12 +94,12 @@ in
         type = types.bool;
         default = true;
       };
-      confirmTimeoutSecs = mkOption {
-        type = types.int;
-        default = 60;
+      activateTimeoutSecs = mkOption {
+        type = types.ints.positive;
+        default = 120;
       };
       soakSecs = mkOption {
-        type = types.int;
+        type = types.ints.unsigned;
         default = 10;
       };
     };

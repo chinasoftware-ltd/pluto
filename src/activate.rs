@@ -23,9 +23,11 @@ const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const WATCHDOG_PATH_ENV: &str =
     "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/sbin:/bin:/usr/sbin:/usr/bin";
 const ACTIVATION_STOP_TIMEOUT_SECS: u64 = 3;
-const MIN_ACTIVATION_BUDGET_SECS: u64 = 5;
-const CHECK_AND_COMMIT_BUDGET_SECS: u64 = 7;
-const MIN_CHECK_BUDGET_SECS: u64 = 5;
+const ACTIVATE_START_SLACK_SECS: u64 = 15;
+const FRESH_SSH_TIMEOUT_SECS: u64 = 15;
+const SYSTEMD_CHECK_TIMEOUT_SECS: u64 = 20;
+const COMMIT_MARGIN_SECS: u64 = 10;
+const ROLLBACK_TIMEOUT_SECS: u64 = 300;
 const PROFILE_SET_TIMEOUT_SECS: u64 = 60;
 const BOOT_INSTALL_TIMEOUT_SECS: u64 = 300;
 const DRY_ACTIVATE_TIMEOUT_SECS: u64 = 120;
@@ -47,6 +49,7 @@ const WATCHDOG_POLL_INTERVAL: Duration = if cfg!(test) {
 const WATCHDOG_WAIT_SLACK_SECS: u64 = if cfg!(test) { 2 } else { 25 };
 
 const WATCHDOG_INTERRUPTED_MARKER: &str = "PLUTO_WATCHDOG_INTERRUPTED";
+const WATCHDOG_SKIPPED_MARKER: &str = "PLUTO_WATCHDOG_SKIPPED";
 const WATCHDOG_ROLLBACK_OK_MARKER: &str = "PLUTO_WATCHDOG_ROLLBACK_OK";
 const WATCHDOG_ROLLBACK_FAILED_PREFIX: &str = "PLUTO_WATCHDOG_ROLLBACK_FAILED:";
 const WATCHDOG_ROLLBACK_INCOMPLETE_MARKER: &str = "PLUTO_WATCHDOG_ROLLBACK_INCOMPLETE";
@@ -57,6 +60,9 @@ const ALREADY_ROLLED_BACK_OK_MARKER: &str = "PLUTO_ALREADY_ROLLED_BACK_OK";
 const ALREADY_ROLLED_BACK_FAILED_MARKER: &str = "PLUTO_ALREADY_ROLLED_BACK_FAILED";
 const COMMIT_FAILED_PREFIX: &str = "PLUTO_COMMIT_FAILED:";
 const LOCK_TAKEN_MARKER: &str = "PLUTO_LOCK_TAKEN";
+const LOCK_HELD_STDERR_MARKER: &str = "pluto: host lock is held";
+const GENERATION_CHANGED_STDERR_MARKER: &str = "pluto: target system changed after preflight";
+const PROFILE_SET_FAILED_STDERR_MARKER: &str = "pluto: failed to set system profile";
 const PROBE_PREFIX: &str = "PLUTO_PROBE=";
 
 /// Parameters required to activate a NixOS system closure on one target host.
@@ -129,6 +135,8 @@ pub struct TxPaths {
     pub lock_path: String,
     pub confirm_lock: String,
     pub armed: String,
+    pub activate_finished: String,
+    pub activate_failed: String,
     pub confirmed: String,
     pub boot_dirty: String,
     pub rollback_started: String,
@@ -162,6 +170,8 @@ impl TxPaths {
             lock_path: format!("{dir}/pluto.lock"),
             confirm_lock: format!("{dir}/pluto-confirm-{tx_id}.lock"),
             armed: format!("{dir}/pluto-tx-{tx_id}.armed"),
+            activate_finished: format!("{dir}/pluto-tx-{tx_id}.activate.finished"),
+            activate_failed: format!("{dir}/pluto-tx-{tx_id}.activate.failed"),
             confirmed: format!("{dir}/pluto-tx-{tx_id}.confirmed"),
             boot_dirty: format!("{dir}/pluto-tx-{tx_id}.boot.dirty"),
             rollback_started: format!("{dir}/pluto-tx-{tx_id}.rollback.started"),
@@ -189,9 +199,11 @@ impl TxPaths {
             .unwrap_or(&self.watchdog_unit)
     }
 
-    fn marker_paths(&self) -> [&str; 7] {
+    fn marker_paths(&self) -> [&str; 9] {
         [
             &self.armed,
+            &self.activate_finished,
+            &self.activate_failed,
             &self.confirmed,
             &self.boot_dirty,
             &self.rollback_started,
@@ -236,12 +248,14 @@ impl TxPaths {
     }
 }
 
-/// Parameters for rendering the host-local watchdog shell script.
+/// Parameters for rendering the host-local two-stage watchdog shell script.
 pub struct WatchdogScriptOpts<'a> {
     pub paths: &'a TxPaths,
     pub prev_system: &'a str,
+    pub expected_profile: &'a str,
     pub restore_profile: &'a str,
-    pub timeout_secs: u64,
+    pub stage1_secs: u64,
+    pub stage2_secs: u64,
     pub rollback_timeout_secs: u64,
     pub lock_json: &'a str,
     pub run_id: &'a str,
@@ -285,37 +299,52 @@ pub struct ControllerRollbackReport {
     pub exit_code: i32,
 }
 
-/// Computes the activation timeout leaving budget for stop, soak, checks, and commit.
-pub fn compute_activate_timeout(confirm_timeout_secs: u64, soak_secs: u64) -> Option<u64> {
-    let min_reserved = soak_secs
-        .saturating_add(ACTIVATION_STOP_TIMEOUT_SECS)
-        .saturating_add(MIN_CHECK_BUDGET_SECS);
-    if confirm_timeout_secs < min_reserved.saturating_add(MIN_ACTIVATION_BUDGET_SECS) {
-        return None;
-    }
-    let preferred_reserved = soak_secs
-        .saturating_add(ACTIVATION_STOP_TIMEOUT_SECS)
-        .saturating_add(CHECK_AND_COMMIT_BUDGET_SECS);
-    if confirm_timeout_secs >= preferred_reserved.saturating_add(MIN_ACTIVATION_BUDGET_SECS) {
-        Some(confirm_timeout_secs - preferred_reserved)
-    } else {
-        Some(confirm_timeout_secs - min_reserved)
-    }
+/// Computed activation, verification, and watchdog budgets for a two-stage rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchdogBudgets {
+    pub activate_timeout_secs: u64,
+    pub stage1_watchdog_secs: u64,
+    pub verify_budget_secs: u64,
+    pub stage2_watchdog_secs: u64,
+    pub rollback_timeout_secs: u64,
 }
 
-/// Validates that `cfg` leaves enough time for activation after soak and checks.
+/// Computes the two-stage watchdog and verification budgets from host config and checks.
+pub fn compute_watchdog_budgets(
+    cfg: &MagicRollbackConfig,
+    checks: &BTreeMap<String, CheckConfig>,
+) -> Option<WatchdogBudgets> {
+    if cfg.activate_timeout_secs == 0 {
+        return None;
+    }
+    let activate_timeout_secs = cfg.activate_timeout_secs;
+    let stage1_watchdog_secs = activate_timeout_secs
+        .saturating_add(ACTIVATION_STOP_TIMEOUT_SECS)
+        .saturating_add(ACTIVATE_START_SLACK_SECS);
+    let custom_checks_secs = crate::checks::max_custom_checks_secs(checks);
+    let verify_budget_secs = FRESH_SSH_TIMEOUT_SECS
+        .saturating_add(cfg.soak_secs)
+        .saturating_add(SYSTEMD_CHECK_TIMEOUT_SECS)
+        .saturating_add(custom_checks_secs);
+    let stage2_watchdog_secs = verify_budget_secs.saturating_add(COMMIT_MARGIN_SECS);
+    Some(WatchdogBudgets {
+        activate_timeout_secs,
+        stage1_watchdog_secs,
+        verify_budget_secs,
+        stage2_watchdog_secs,
+        rollback_timeout_secs: ROLLBACK_TIMEOUT_SECS,
+    })
+}
+
+/// Validates `cfg` and computes the two-stage watchdog budgets for `host`.
 pub fn validate_rollback_window(
     host: &str,
     cfg: &MagicRollbackConfig,
-) -> Result<u64, ActivateError> {
-    compute_activate_timeout(cfg.confirm_timeout_secs, cfg.soak_secs).ok_or_else(|| {
-        ActivateError::WatchdogArmFailed {
-            host: host.to_string(),
-            detail: format!(
-                "magicRollback.confirmTimeoutSecs ({}s) leaves no time for activation after soak ({}s) and checks",
-                cfg.confirm_timeout_secs, cfg.soak_secs
-            ),
-        }
+    checks: &BTreeMap<String, CheckConfig>,
+) -> Result<WatchdogBudgets, ActivateError> {
+    compute_watchdog_budgets(cfg, checks).ok_or_else(|| ActivateError::WatchdogArmFailed {
+        host: host.to_string(),
+        detail: "magicRollback.activateTimeoutSecs must be at least 1s".to_string(),
     })
 }
 
@@ -336,11 +365,60 @@ fn build_managed_activation_cmd_with_path(
     verb: &str,
     path_env: &str,
 ) -> String {
-    let timeout_props = match timeout_secs {
-        Some(secs) => format!(
-            "--property=TimeoutStartSec={secs} --property=TimeoutStopSec={ACTIVATION_STOP_TIMEOUT_SECS}"
+    let (timeout_props, exec_part, watchdog_post_check) = match timeout_secs {
+        Some(secs) => {
+            // refuse to activate if watchdog already started rollback or exited, and write
+            // finish/fail markers inside the unit so watchdog transitions even if SSH drops
+            let inner = format!(
+                "if [ ! -e {armed} ] || [ -e {started} ] || [ -e {ok} ] || [ -e {failed} ] || \
+                    ! (exec 8<{confirm_lock}; flock -n 8) 2>/dev/null; then \
+                   echo {skipped} >&2; \
+                   exit 124; \
+                 fi; \
+                 {new}/bin/switch-to-configuration {verb}; \
+                 rc=$?; \
+                 if [ \"$rc\" -eq 0 ]; then \
+                   if [ ! -e {started} ] && [ ! -e {ok} ] && [ ! -e {failed} ]; then \
+                     : > {act_done}; \
+                   fi; \
+                 else \
+                   : > {act_fail}; \
+                 fi; \
+                 exit \"$rc\"",
+                armed = shell_quote(&paths.armed),
+                started = shell_quote(&paths.rollback_started),
+                ok = shell_quote(&paths.rolledback_ok),
+                failed = shell_quote(&paths.rolledback_failed),
+                confirm_lock = shell_quote(&paths.confirm_lock),
+                skipped = shell_quote(WATCHDOG_SKIPPED_MARKER),
+                new = shell_quote(new_system),
+                act_done = shell_quote(&paths.activate_finished),
+                act_fail = shell_quote(&paths.activate_failed),
+            );
+            let post = format!(
+                "if [ ! -e {armed} ] || [ -e {started} ] || [ -e {ok} ] || [ -e {failed} ]; then \
+                   echo {interrupted} >&2; \
+                   if [ \"$rc\" -eq 0 ]; then rc=124; fi; \
+                 fi; ",
+                armed = shell_quote(&paths.armed),
+                started = shell_quote(&paths.rollback_started),
+                ok = shell_quote(&paths.rolledback_ok),
+                failed = shell_quote(&paths.rolledback_failed),
+                interrupted = shell_quote(WATCHDOG_INTERRUPTED_MARKER),
+            );
+            (
+                format!(
+                    "--property=TimeoutStartSec={secs} --property=TimeoutStopSec={ACTIVATION_STOP_TIMEOUT_SECS}"
+                ),
+                format!("/bin/sh -c {}", shell_quote(&inner)),
+                post,
+            )
+        }
+        None => (
+            "--property=TimeoutStartSec=infinity".to_string(),
+            format!("{}/bin/switch-to-configuration {verb}", shell_quote(new_system)),
+            String::new(),
         ),
-        None => "--property=TimeoutStartSec=infinity".to_string(),
     };
     format!(
         "export PATH={path}; \
@@ -349,21 +427,118 @@ fn build_managed_activation_cmd_with_path(
          --service-type=oneshot \
          --setenv=PATH={path} \
          {timeout_props} \
-         {new}/bin/switch-to-configuration {verb}; \
+         {exec_part}; \
          rc=$?; \
-         if [ -e {started} ] || [ -e {ok} ] || [ -e {failed} ]; then \
-           echo {interrupted} >&2; \
-           if [ \"$rc\" -eq 0 ]; then rc=124; fi; \
-         fi; \
+         {watchdog_post_check}\
          exit \"$rc\"",
         unit_svc = shell_quote(&paths.activate_unit),
         unit = shell_quote(paths.activate_unit_base()),
         path = shell_quote(path_env),
-        new = shell_quote(new_system),
-        started = shell_quote(&paths.rollback_started),
-        ok = shell_quote(&paths.rolledback_ok),
-        failed = shell_quote(&paths.rolledback_failed),
-        interrupted = shell_quote(WATCHDOG_INTERRUPTED_MARKER),
+    )
+}
+
+struct NoRollbackActivateOpts<'a> {
+    paths: &'a TxPaths,
+    new_system: &'a str,
+    verb: &'a str,
+    set_profile: bool,
+    expected_current: &'a str,
+    expected_profile: &'a str,
+    lock_json: &'a str,
+    run_id: &'a str,
+    path_env: &'a str,
+}
+
+fn build_no_rollback_activation_cmd(opts: &NoRollbackActivateOpts<'_>) -> String {
+    let paths = opts.paths;
+    let recheck = post_lock_generation_check_snippet(
+        paths,
+        opts.expected_current,
+        opts.expected_profile,
+        true,
+    );
+    let safe_rm = safe_rm_lock_held(&paths.lock_path, opts.run_id);
+    let set_profile_part = if opts.set_profile {
+        let set_cmd = format!(
+            "nix-env -p {} --set {}",
+            shell_quote(&paths.system_profile),
+            shell_quote(opts.new_system)
+        );
+        format!(
+            "({set_bounded}); \
+             set_rc=$?; \
+             if [ \"$set_rc\" -ne 0 ]; then \
+               echo {profile_failed} >&2; \
+               {safe_rm}; \
+               exit \"$set_rc\"; \
+             fi; ",
+            set_bounded = bounded_cmd(PROFILE_SET_TIMEOUT_SECS, &set_cmd),
+            profile_failed = shell_quote(PROFILE_SET_FAILED_STDERR_MARKER),
+        )
+    } else {
+        String::new()
+    };
+
+    // hold flock inside the transient unit across profile update and activation
+    let inner = format!(
+        "export PATH={path}; \
+         exec 9>>{lock}; \
+         flock -n 9 || {{ echo {lock_held} >&2; exit 42; }}; \
+         {recheck}; \
+         printf '%s\\n' {lock_json} > {lock}; \
+         {set_profile_part}\
+         {new}/bin/switch-to-configuration {verb}; \
+         rc=$?; \
+         {safe_rm}; \
+         exit \"$rc\"",
+        path = shell_quote(opts.path_env),
+        lock = shell_quote(&paths.lock_path),
+        lock_held = shell_quote(LOCK_HELD_STDERR_MARKER),
+        lock_json = shell_quote(opts.lock_json),
+        new = shell_quote(opts.new_system),
+        verb = opts.verb,
+    );
+
+    format!(
+        "export PATH={path}; \
+         systemctl reset-failed {unit_svc} 2>/dev/null || true; \
+         LC_ALL=C systemd-run --wait --pipe --unit={unit} \
+         --service-type=oneshot \
+         --setenv=PATH={path} \
+         --property=TimeoutStartSec=infinity \
+         /bin/sh -c {inner}",
+        path = shell_quote(opts.path_env),
+        unit_svc = shell_quote(&paths.activate_unit),
+        unit = shell_quote(paths.activate_unit_base()),
+        inner = shell_quote(&inner),
+    )
+}
+
+fn post_lock_generation_check_snippet(
+    paths: &TxPaths,
+    expected_current: &str,
+    expected_profile: &str,
+    emit_stderr_marker: bool,
+) -> String {
+    let stderr_part = if emit_stderr_marker {
+        format!("echo {} >&2; ", shell_quote(GENERATION_CHANGED_STDERR_MARKER))
+    } else {
+        String::new()
+    };
+    format!(
+        "cur_now=$(readlink -f {cur_link} 2>/dev/null || true); \
+         prof_now=$(readlink -f {sys_prof} 2>/dev/null || true); \
+         if [ -z \"$cur_now\" ]; then cur_now=\"$prof_now\"; fi; \
+         if ( [ -n {exp_cur} ] && [ \"$cur_now\" != {exp_cur} ] ) || \
+            ( [ -n {exp_prof} ] && [ \"$prof_now\" != {exp_prof} ] ); then \
+           if [ ! -s {lock} ]; then rm -f {lock}; fi; \
+           {stderr_part}exit 43; \
+         fi",
+        cur_link = shell_quote(&paths.current_system_link),
+        sys_prof = shell_quote(&paths.system_profile),
+        exp_cur = shell_quote(expected_current),
+        exp_prof = shell_quote(expected_profile),
+        lock = shell_quote(&paths.lock_path),
     )
 }
 
@@ -390,6 +565,11 @@ fn activation_failure_detail(verb: &str, exit_code: i32, stderr: &str) -> Option
             Some(term) => format!("switch-to-configuration {verb} timed out ({term})"),
             None => format!("switch-to-configuration {verb} timed out"),
         });
+    }
+    if footer.watchdog_skipped {
+        return Some(format!(
+            "switch-to-configuration {verb} skipped: rollback watchdog already expired"
+        ));
     }
     if footer.watchdog_interrupted {
         return Some(match footer.termination {
@@ -450,6 +630,7 @@ fn termination_failure_detail(
 struct SystemdRunFooter {
     unit_result: Option<String>,
     termination: Option<String>,
+    watchdog_skipped: bool,
     watchdog_interrupted: bool,
 }
 
@@ -468,6 +649,7 @@ fn parse_systemd_run_footer(stderr: &str) -> SystemdRunFooter {
 
     let mut unit_result = None;
     let mut termination = None;
+    let watchdog_skipped = lines.iter().any(|line| line.trim() == WATCHDOG_SKIPPED_MARKER);
     let mut watchdog_interrupted = false;
 
     for line in &lines[scan_start..] {
@@ -484,6 +666,7 @@ fn parse_systemd_run_footer(stderr: &str) -> SystemdRunFooter {
     SystemdRunFooter {
         unit_result,
         termination,
+        watchdog_skipped,
         watchdog_interrupted,
     }
 }
@@ -512,6 +695,7 @@ fn classify_termination(term: &str) -> Option<AbnormalTermination> {
 fn is_metadata_or_hint_line(line: &str) -> bool {
     line.is_empty()
         || line == WATCHDOG_INTERRUPTED_MARKER
+        || line == PROFILE_SET_FAILED_STDERR_MARKER
         || line.starts_with("PLUTO_")
         || line.starts_with("hint:")
         || line.starts_with("Running as unit:")
@@ -705,9 +889,15 @@ fn profile_restore_snippet(
     )
 }
 
-/// Builds the watchdog shell script executed inside `pluto-watchdog-<tx_id>.service`.
+/// Builds the two-stage watchdog shell script executed inside `pluto-watchdog-<tx_id>.service`.
 pub fn build_watchdog_script(opts: &WatchdogScriptOpts<'_>) -> String {
     let paths = opts.paths;
+    let recheck = post_lock_generation_check_snippet(
+        paths,
+        opts.prev_system,
+        opts.expected_profile,
+        false,
+    );
     let bounded_switch = bounded_switch_cmd(
         opts.prev_system,
         opts.rollback_timeout_secs,
@@ -721,9 +911,18 @@ pub fn build_watchdog_script(opts: &WatchdogScriptOpts<'_>) -> String {
         "export PATH={path}; \
          exec 9>>{lock}; \
          flock -n 9 || exit 42; \
+         {recheck}; \
          printf '%s\\n' {lock_json} > {lock}; \
          : > {armed}; \
-         sleep {timeout_secs}; \
+         w=0; \
+         while [ \"$w\" -lt {stage1_secs} ]; do \
+           if [ -e {act_done} ] || [ -e {act_fail} ] || [ -e {confirmed} ] || [ -e {ok} ]; then break; fi; \
+           sleep 1; \
+           w=$((w + 1)); \
+         done; \
+         if [ -e {act_done} ] && [ ! -e {act_fail} ] && [ ! -e {confirmed} ] && [ ! -e {ok} ]; then \
+           if [ {stage2_secs} -gt 0 ]; then sleep {stage2_secs}; fi; \
+         fi; \
          exec 8>>{confirm_lock}; \
          flock 8 || exit 75; \
          if [ -e {confirmed} ] && [ ! -e {dirty} ]; then \
@@ -760,7 +959,10 @@ pub fn build_watchdog_script(opts: &WatchdogScriptOpts<'_>) -> String {
         lock = shell_quote(&paths.lock_path),
         lock_json = shell_quote(opts.lock_json),
         armed = shell_quote(&paths.armed),
-        timeout_secs = opts.timeout_secs,
+        stage1_secs = opts.stage1_secs,
+        stage2_secs = opts.stage2_secs,
+        act_done = shell_quote(&paths.activate_finished),
+        act_fail = shell_quote(&paths.activate_failed),
         confirm_lock = shell_quote(&paths.confirm_lock),
         confirmed = shell_quote(&paths.confirmed),
         dirty = shell_quote(&paths.boot_dirty),
@@ -830,7 +1032,8 @@ pub fn build_controller_rollback_script(opts: &ControllerRollbackOpts<'_>) -> St
            rm -f {started} {log}; \
          fi; \
          wd_active=0; \
-         if [ \"$wd_finished\" -eq 0 ] && systemctl is-active --quiet {watchdog_unit} 2>/dev/null; then \
+         wd_state=$(systemctl show -p ActiveState --value {watchdog_unit} 2>/dev/null || echo unknown); \
+         if [ \"$wd_finished\" -eq 0 ] && [ \"$wd_state\" != 'inactive' ] && [ \"$wd_state\" != 'failed' ]; then \
            wd_active=1; \
          else \
            exec 9>>{lock}; \
@@ -1086,7 +1289,7 @@ fn build_recovery_probe_cmd(opts: &RecoveryProbeOpts<'_>) -> String {
     let require_block = if opts.require_marker {
         format!(
             "if [ ! -e {ok} ] && [ \"$rebooted\" -eq 0 ]; then \
-               if [ \"$lock_held\" -eq 1 ] || [ \"$wd_state\" = 'active' ] || [ \"$wd_state\" = 'activating' ]; then \
+               if [ \"$lock_held\" -eq 1 ] || [ \"$wd_dead\" -eq 0 ]; then \
                  echo {waiting}; exit 5; \
                fi; \
                printf '%sWATCHDOG_INACTIVE:%s\\n' {prefix} \"$cur\"; exit 7; \
@@ -1115,14 +1318,16 @@ fn build_recovery_probe_cmd(opts: &RecoveryProbeOpts<'_>) -> String {
          cur=$(readlink -f {cur_link} 2>/dev/null || true); \
          prof=$(readlink -f {sys_prof} 2>/dev/null || true); \
          bid=$(cat {boot_id_path} 2>/dev/null || true); \
-         wd_state=$(systemctl show -p ActiveState --value {wd_unit} 2>/dev/null || echo inactive); \
+         wd_state=$(systemctl show -p ActiveState --value {wd_unit} 2>/dev/null || echo unknown); \
+         wd_dead=0; \
+         if [ \"$wd_state\" = 'inactive' ] || [ \"$wd_state\" = 'failed' ]; then wd_dead=1; fi; \
          dirty=0; [ -e {dirty} ] && dirty=1; \
          lock_held=0; \
          if [ -e {confirm_lock} ]; then \
            if ! (exec 8<{confirm_lock}; flock -n 8) 2>/dev/null; then lock_held=1; fi; \
          fi; \
          if [ -e {started} ]; then \
-           if [ \"$lock_held\" -eq 1 ] || [ \"$wd_state\" = 'active' ] || [ \"$wd_state\" = 'activating' ]; then \
+           if [ \"$lock_held\" -eq 1 ] || [ \"$wd_dead\" -eq 0 ]; then \
              echo {in_progress}; exit 4; \
            fi; \
            printf '%sSTALE_STARTED:%s\\n' {prefix} \"$cur\"; \
@@ -1221,11 +1426,11 @@ fn parse_recovery_probe_output(
                 Some((a, c)) => (a.trim().to_string(), c.trim().to_string()),
                 None => ("watchdog".to_string(), raw_fail.trim().to_string()),
             };
-            let wd_state = cols.get(1).copied().unwrap_or("inactive").trim();
+            let wd_state = cols.get(1).copied().unwrap_or("unknown").trim();
             return RecoveryProbe::RollbackFailed {
                 actor,
                 code,
-                watchdog_active: matches!(wd_state, "active" | "activating"),
+                watchdog_active: !matches!(wd_state, "inactive" | "failed"),
                 current_system: cols.get(2).copied().unwrap_or("").trim().to_string(),
                 profile_system: cols.get(3).copied().unwrap_or("").trim().to_string(),
                 boot_dirty: cols.get(4).copied().unwrap_or("0").trim() == "1",
@@ -1333,6 +1538,7 @@ fn enrich_rollback_reason(base_reason: &str, report: &ControllerRollbackReport) 
 struct ActivateEnv {
     paths_override: Option<TxPaths>,
     path_env: String,
+    verify_budget_override: Option<Duration>,
 }
 
 impl Default for ActivateEnv {
@@ -1340,6 +1546,7 @@ impl Default for ActivateEnv {
         Self {
             paths_override: None,
             path_env: WATCHDOG_PATH_ENV.to_string(),
+            verify_budget_override: None,
         }
     }
 }
@@ -1399,6 +1606,7 @@ async fn activate_host_inner(
         preflight: &preflight,
         paths,
         path_env: env.path_env,
+        verify_budget_override: env.verify_budget_override,
         events,
     };
 
@@ -1486,10 +1694,16 @@ async fn run_preflight(
 fn build_boot_only_script(
     paths: &TxPaths,
     req: &ActivateRequest,
-    restore_profile: &str,
+    preflight: &PreflightInfo,
     lock_json: &str,
     path_env: &str,
 ) -> String {
+    let recheck = post_lock_generation_check_snippet(
+        paths,
+        &preflight.current_system,
+        &preflight.profile_system,
+        true,
+    );
     let set_cmd = format!(
         "nix-env -p {} --set {}",
         shell_quote(&paths.system_profile),
@@ -1499,13 +1713,15 @@ fn build_boot_only_script(
         "{}/bin/switch-to-configuration boot",
         shell_quote(&req.new_system)
     );
-    let restore = profile_restore_snippet(paths, restore_profile, Some(&paths.rollback_log));
+    let restore =
+        profile_restore_snippet(paths, preflight.restore_profile(), Some(&paths.rollback_log));
     let safe_rm = safe_rm_lock_held(&paths.lock_path, &req.run_id);
     // redirect output to rollback_log and ignore SIGPIPE so SSH drops cannot abort boot updates
     format!(
         "export PATH={path}; \
          trap '' PIPE; \
-         exec 9>>{lock}; flock -n 9 || exit 42; \
+         exec 9>>{lock}; flock -n 9 || {{ echo {lock_held} >&2; exit 42; }}; \
+         {recheck}; \
          printf '%s\\n' {lock_json} > {lock}; \
          rm -f {log} {confirmed}; \
          : > {dirty}; \
@@ -1526,6 +1742,7 @@ fn build_boot_only_script(
          exit \"$rc\"",
         path = shell_quote(path_env),
         lock = shell_quote(&paths.lock_path),
+        lock_held = shell_quote(LOCK_HELD_STDERR_MARKER),
         lock_json = shell_quote(lock_json),
         log = shell_quote(&paths.rollback_log),
         confirmed = shell_quote(&paths.confirmed),
@@ -1542,6 +1759,7 @@ struct ActivateSession<'a> {
     preflight: &'a PreflightInfo,
     paths: TxPaths,
     path_env: String,
+    verify_budget_override: Option<Duration>,
     events: &'a EventSender,
 }
 
@@ -1579,7 +1797,7 @@ impl ActivateSession<'_> {
     }
 
     fn rollback_timeout_secs(&self) -> u64 {
-        self.req.rollback_cfg.confirm_timeout_secs.max(60)
+        ROLLBACK_TIMEOUT_SECS
     }
 
     async fn activate_dry_run(&self) -> Result<ActivateOutcome, ActivateError> {
@@ -1676,7 +1894,7 @@ impl ActivateSession<'_> {
         let commit_cmd = build_boot_only_script(
             &self.paths,
             self.req,
-            self.preflight.restore_profile(),
+            self.preflight,
             &lock_json,
             &self.path_env,
         );
@@ -1700,10 +1918,17 @@ impl ActivateSession<'_> {
             }
         };
 
-        if out.exit_code == 42 {
+        if out.exit_code == 42 && out.stderr.contains(LOCK_HELD_STDERR_MARKER) {
             return Err(
                 read_lock_held_error(self.ssh, self.req, &self.paths.lock_path, self.events).await,
             );
+        }
+        if out.exit_code == 43 && out.stderr.contains(GENERATION_CHANGED_STDERR_MARKER) {
+            return Err(ActivateError::ActivationFailed {
+                host: self.req.host_name.clone(),
+                detail: "target system changed after preflight before lock was acquired; rerun pluto apply"
+                    .to_string(),
+            });
         }
         let has_commit_failed = parse_commit_failed_marker(&out.stderr).is_some();
         if out.exit_code == 255 && !has_commit_failed {
@@ -1878,45 +2103,9 @@ impl ActivateSession<'_> {
     }
 
     async fn activate_without_watchdog(&self) -> Result<ActivateOutcome, ActivateError> {
-        let lock_json = self.lock_json();
-        let acquire_cmd = format!(
-            "export PATH={path}; exec 9>>{lock}; flock -n 9 || exit 42; printf '%s\\n' {lock_json} > {lock}",
-            path = shell_quote(&self.path_env),
-            lock = shell_quote(&self.paths.lock_path),
-            lock_json = shell_quote(&lock_json),
-        );
-        let lock_out = self
-            .ssh
-            .run_privileged(
-                &self.req.target,
-                &acquire_cmd,
-                SshExecOpts {
-                    mode: SshMode::Multiplexed,
-                    timeout: Some(Duration::from_secs(20)),
-                    stream_logs: false,
-                    privileged: true,
-                },
-            )
-            .await?;
-        if lock_out.exit_code == 42 {
-            return Err(
-                read_lock_held_error(self.ssh, self.req, &self.paths.lock_path, self.events).await,
-            );
-        }
-
         let res = self.run_no_rollback_body().await;
-        // leave the lock file metadata intact while the activation unit is still running
-        let cleanup_cmd = format!(
-            "export PATH={path}; \
-             state=$(systemctl show -p ActiveState --value {unit} 2>/dev/null || echo inactive); \
-             if [ \"$state\" != 'active' ] && [ \"$state\" != 'activating' ]; then \
-               systemctl reset-failed {unit} 2>/dev/null || true; \
-               {safe_rm}; \
-             fi",
-            path = shell_quote(&self.path_env),
-            unit = shell_quote(&self.paths.activate_unit),
-            safe_rm = safe_rm_lock_unlocked(&self.paths.lock_path, &self.req.run_id),
-        );
+        // fail closed: only clear the lock if systemd confirms the unit is inactive or failed
+        let cleanup_cmd = build_no_rollback_cleanup_cmd(&self.paths, &self.req.run_id, &self.path_env);
         let _ = self
             .ssh
             .run_privileged(
@@ -1940,47 +2129,86 @@ impl ActivateSession<'_> {
             detail: Some("activating without watchdog".to_string()),
         });
 
-        // register the generation in the system profile before switch updates bootloader entries
-        if self.req.action == ApplyAction::Switch {
-            let set_cmd = format!(
-                "export PATH={path}; nix-env -p {} --set {}",
-                shell_quote(&self.paths.system_profile),
-                shell_quote(&self.req.new_system),
-                path = shell_quote(&self.path_env),
-            );
-            let out = self
-                .ssh
-                .run_privileged(
-                    &self.req.target,
-                    &set_cmd,
-                    SshExecOpts {
-                        mode: SshMode::Multiplexed,
-                        timeout: Some(Duration::from_secs(PROFILE_SET_TIMEOUT_SECS)),
-                        stream_logs: true,
-                        privileged: true,
-                    },
-                )
-                .await?;
-            if out.exit_code != 0 {
-                return Err(ActivateError::ActivationFailed {
-                    host: self.req.host_name.clone(),
-                    detail: format!("nix-env --set exited with {}", out.exit_code),
-                });
-            }
-        }
+        let verb = match self.req.action {
+            ApplyAction::Switch => "switch",
+            ApplyAction::Test => "test",
+            ApplyAction::Boot => "boot",
+            ApplyAction::DryRun => "dry-activate",
+        };
+        let lock_json = self.lock_json();
+        let cmd = build_no_rollback_activation_cmd(&NoRollbackActivateOpts {
+            paths: &self.paths,
+            new_system: &self.req.new_system,
+            verb,
+            set_profile: self.req.action == ApplyAction::Switch,
+            expected_current: &self.preflight.current_system,
+            expected_profile: &self.preflight.profile_system,
+            lock_json: &lock_json,
+            run_id: &self.req.run_id,
+            path_env: &self.path_env,
+        });
 
-        run_managed_activation(
+        let out = self
+            .ssh
+            .run_privileged(
+                &self.req.target,
+                &cmd,
+                SshExecOpts {
+                    mode: SshMode::Multiplexed,
+                    timeout: Some(Duration::from_secs(NO_ROLLBACK_SSH_TIMEOUT_SECS)),
+                    stream_logs: true,
+                    privileged: true,
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                crate::error::SshError::Timeout { secs, .. } => ActivateError::ActivationFailed {
+                    host: self.req.host_name.clone(),
+                    detail: format!(
+                        "SSH wait timed out after {secs}s; {} may still be running",
+                        self.paths.activate_unit
+                    ),
+                },
+                other => ActivateError::from(other),
+            })?;
+
+        if out.exit_code == 42 && out.stderr.contains(LOCK_HELD_STDERR_MARKER) {
+            return Err(
+                read_lock_held_error(self.ssh, self.req, &self.paths.lock_path, self.events).await,
+            );
+        }
+        if out.exit_code == 43 && out.stderr.contains(GENERATION_CHANGED_STDERR_MARKER) {
+            return Err(ActivateError::ActivationFailed {
+                host: self.req.host_name.clone(),
+                detail: "target system changed after preflight before lock was acquired; rerun pluto apply"
+                    .to_string(),
+            });
+        }
+        if out.exit_code != 0 && out.stderr.contains(PROFILE_SET_FAILED_STDERR_MARKER) {
+            let detail = if out.exit_code == 124 {
+                format!("nix-env --set timed out after {PROFILE_SET_TIMEOUT_SECS}s")
+            } else {
+                match extract_meaningful_failure_line(&out.stderr) {
+                    Some(line) => format!("nix-env --set exited with {}: {line}", out.exit_code),
+                    None => format!("nix-env --set exited with {}", out.exit_code),
+                }
+            };
+            return Err(ActivateError::ActivationFailed {
+                host: self.req.host_name.clone(),
+                detail,
+            });
+        }
+        check_activation_output(&self.req.host_name, verb, out.exit_code, &out.stderr)?;
+
+        let (stage_tx, _) = tokio::sync::watch::channel("fresh-ssh");
+        if let Err(reason) = verify_post_activation(
             self.ssh,
             self.req,
-            &self.paths,
-            &self.path_env,
-            None,
-            self.req.action,
+            &self.preflight.baseline,
+            self.events,
+            &stage_tx,
         )
-        .await?;
-
-        if let Err(reason) =
-            verify_post_activation(self.ssh, self.req, &self.preflight.baseline, self.events).await
+        .await
         {
             return Err(ActivateError::ActivationFailed {
                 host: self.req.host_name.clone(),
@@ -2004,14 +2232,18 @@ impl ActivateSession<'_> {
     }
 
     async fn activate_with_watchdog(&self) -> Result<ActivateOutcome, ActivateError> {
-        let act_timeout = validate_rollback_window(&self.req.host_name, &self.req.rollback_cfg)?;
+        let budgets = validate_rollback_window(
+            &self.req.host_name,
+            &self.req.rollback_cfg,
+            &self.req.checks,
+        )?;
 
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
             phase: HostPhase::Activating,
             detail: Some("arming rollback watchdog".to_string()),
         });
-        self.arm_watchdog_and_lock().await?;
+        self.arm_watchdog_and_lock(budgets).await?;
 
         self.events.emit(PlutoEvent::HostPhase {
             host: self.req.host_name.clone(),
@@ -2024,7 +2256,7 @@ impl ActivateSession<'_> {
             self.req,
             &self.paths,
             &self.path_env,
-            Some(act_timeout),
+            Some(budgets.activate_timeout_secs),
             ApplyAction::Test,
         )
         .await
@@ -2033,13 +2265,48 @@ impl ActivateSession<'_> {
                 ActivateError::ActivationFailed { detail, .. } => detail,
                 other => other.to_string(),
             };
-            return self.handle_failure_and_rollback(reason, false).await;
+            let wait_secs = budgets
+                .stage1_watchdog_secs
+                .saturating_add(budgets.stage2_watchdog_secs);
+            return self
+                .handle_failure_and_rollback(reason, false, wait_secs)
+                .await;
         }
 
-        if let Err(reason) =
-            verify_post_activation(self.ssh, self.req, &self.preflight.baseline, self.events).await
+        let verify_budget = self
+            .verify_budget_override
+            .unwrap_or_else(|| Duration::from_secs(budgets.verify_budget_secs));
+        let (stage_tx, stage_rx) =
+            tokio::sync::watch::channel("fresh-ssh (waiting for SSH or auth slot)");
+        let verify_res = match tokio::time::timeout(
+            verify_budget,
+            verify_post_activation(
+                self.ssh,
+                self.req,
+                &self.preflight.baseline,
+                self.events,
+                &stage_tx,
+            ),
+        )
+        .await
         {
-            return self.handle_failure_and_rollback(reason, false).await;
+            Ok(res) => res,
+            Err(_) => {
+                let stage = *stage_rx.borrow();
+                let budget_label = if verify_budget.as_secs() > 0 {
+                    format!("{}s", verify_budget.as_secs())
+                } else {
+                    format!("{}ms", verify_budget.as_millis())
+                };
+                Err(format!(
+                    "post-activation verification timed out after {budget_label} during {stage}"
+                ))
+            }
+        };
+        if let Err(reason) = verify_res {
+            return self
+                .handle_failure_and_rollback(reason, false, budgets.stage2_watchdog_secs)
+                .await;
         }
 
         let finalizing_detail = if self.req.action == ApplyAction::Switch {
@@ -2053,17 +2320,19 @@ impl ActivateSession<'_> {
             detail: Some(finalizing_detail.to_string()),
         });
 
-        self.commit_activation().await
+        self.commit_activation(budgets.stage2_watchdog_secs).await
     }
 
-    async fn arm_watchdog_and_lock(&self) -> Result<(), ActivateError> {
+    async fn arm_watchdog_and_lock(&self, budgets: WatchdogBudgets) -> Result<(), ActivateError> {
         let lock_json = self.lock_json();
         let script = build_watchdog_script(&WatchdogScriptOpts {
             paths: &self.paths,
             prev_system: &self.preflight.current_system,
+            expected_profile: &self.preflight.profile_system,
             restore_profile: self.preflight.restore_profile(),
-            timeout_secs: self.req.rollback_cfg.confirm_timeout_secs,
-            rollback_timeout_secs: self.rollback_timeout_secs(),
+            stage1_secs: budgets.stage1_watchdog_secs,
+            stage2_secs: budgets.stage2_watchdog_secs,
+            rollback_timeout_secs: budgets.rollback_timeout_secs,
             lock_json: &lock_json,
             run_id: &self.req.run_id,
             path_env: &self.path_env,
@@ -2173,6 +2442,13 @@ impl ActivateSession<'_> {
                             .await,
                     );
                 }
+                if status == "43" {
+                    return Err(ActivateError::ActivationFailed {
+                        host: self.req.host_name.clone(),
+                        detail: "target system changed after preflight before lock was acquired; rerun pluto apply"
+                            .to_string(),
+                    });
+                }
                 return Err(ActivateError::WatchdogArmFailed {
                     host: self.req.host_name.clone(),
                     detail: format!("watchdog exited early ({state}, status {status})"),
@@ -2187,7 +2463,7 @@ impl ActivateSession<'_> {
         })
     }
 
-    async fn commit_activation(&self) -> Result<ActivateOutcome, ActivateError> {
+    async fn commit_activation(&self, watchdog_wait_secs: u64) -> Result<ActivateOutcome, ActivateError> {
         let is_switch = self.req.action == ApplyAction::Switch;
         let lock_wait_secs = 60;
         let commit_cmd = build_commit_script(&CommitScriptOpts {
@@ -2222,7 +2498,11 @@ impl ActivateSession<'_> {
             Ok(out) => out,
             Err(err) => {
                 return self
-                    .recover_after_commit_ssh_error(err.to_string(), is_switch)
+                    .recover_after_commit_ssh_error(
+                        err.to_string(),
+                        is_switch,
+                        watchdog_wait_secs,
+                    )
                     .await;
             }
         };
@@ -2252,6 +2532,7 @@ impl ActivateSession<'_> {
                 .handle_failure_and_rollback(
                     "watchdog rollback failed before commit".to_string(),
                     is_switch,
+                    watchdog_wait_secs,
                 )
                 .await;
         }
@@ -2261,12 +2542,16 @@ impl ActivateSession<'_> {
             let reason = extract_meaningful_failure_line(&out.stderr)
                 .map(|l| format!("SSH exited with 255: {l}"))
                 .unwrap_or_else(|| "SSH connection dropped (exit 255)".to_string());
-            return self.recover_after_commit_ssh_error(reason, is_switch).await;
+            return self
+                .recover_after_commit_ssh_error(reason, is_switch, watchdog_wait_secs)
+                .await;
         }
 
         if out.exit_code != 0 {
             let detail = format_boot_commit_failure("commit", out.exit_code, &out.stderr);
-            return self.handle_failure_and_rollback(detail, is_switch).await;
+            return self
+                .handle_failure_and_rollback(detail, is_switch, watchdog_wait_secs)
+                .await;
         }
 
         self.finish_committed(SshMode::Multiplexed).await
@@ -2276,6 +2561,7 @@ impl ActivateSession<'_> {
         &self,
         err_msg: String,
         is_switch: bool,
+        watchdog_wait_secs: u64,
     ) -> Result<ActivateOutcome, ActivateError> {
         self.events.emit_log(
             &self.req.host_name,
@@ -2332,8 +2618,12 @@ impl ActivateSession<'_> {
             sleep(RECOVERY_POLL_INTERVAL).await;
         }
 
-        self.handle_failure_and_rollback(format!("commit SSH error: {err_msg}"), is_switch)
-            .await
+        self.handle_failure_and_rollback(
+            format!("commit SSH error: {err_msg}"),
+            is_switch,
+            watchdog_wait_secs,
+        )
+        .await
     }
 
     fn build_commit_state_probe_cmd(&self, is_switch: bool) -> String {
@@ -2393,6 +2683,7 @@ impl ActivateSession<'_> {
         &self,
         mut reason: String,
         verify_profile: bool,
+        watchdog_wait_secs: u64,
     ) -> Result<ActivateOutcome, ActivateError> {
         self.events.emit_log(
             &self.req.host_name,
@@ -2450,11 +2741,14 @@ impl ActivateSession<'_> {
                     // controller ran first and failed while watchdog is still armed
                     return self
                         .wait_for_watchdog_or_fresh_retry(
-                            &rollback_cmd,
-                            ssh_timeout,
+                            WatchdogWaitOpts {
+                                rollback_cmd: &rollback_cmd,
+                                ssh_timeout,
+                                verify_profile,
+                                watchdog_wait_secs,
+                                allow_fresh_retry: false,
+                            },
                             reason,
-                            verify_profile,
-                            false,
                         )
                         .await;
                 }
@@ -2471,11 +2765,14 @@ impl ActivateSession<'_> {
 
         reason = format!("{reason} ({controller_note})");
         self.wait_for_watchdog_or_fresh_retry(
-            &rollback_cmd,
-            ssh_timeout,
+            WatchdogWaitOpts {
+                rollback_cmd: &rollback_cmd,
+                ssh_timeout,
+                verify_profile,
+                watchdog_wait_secs,
+                allow_fresh_retry: true,
+            },
             reason,
-            verify_profile,
-            true,
         )
         .await
     }
@@ -2532,16 +2829,13 @@ impl ActivateSession<'_> {
 
     async fn wait_for_watchdog_or_fresh_retry(
         &self,
-        rollback_cmd: &str,
-        ssh_timeout: Duration,
+        opts: WatchdogWaitOpts<'_>,
         mut reason: String,
-        verify_profile: bool,
-        allow_fresh_retry: bool,
     ) -> Result<ActivateOutcome, ActivateError> {
         let wait_budget = Duration::from_secs(
-            self.req.rollback_cfg.confirm_timeout_secs + WATCHDOG_WAIT_SLACK_SECS,
+            opts.watchdog_wait_secs.saturating_add(WATCHDOG_WAIT_SLACK_SECS),
         );
-        let recovery = self.poll_recovery(wait_budget, true, verify_profile).await;
+        let recovery = self.poll_recovery(wait_budget, true, opts.verify_profile).await;
 
         if matches!(recovery.terminal, RecoveryTerminal::AlreadyCommitted) {
             self.events.emit_log(
@@ -2568,13 +2862,13 @@ impl ActivateSession<'_> {
         };
 
         if let Some((failed_info, wd_log)) = retry_trigger {
-            if allow_fresh_retry
+            if opts.allow_fresh_retry
                 && let Some(res) = self
                     .attempt_fresh_controller_retry(
-                        rollback_cmd,
-                        ssh_timeout,
+                        opts.rollback_cmd,
+                        opts.ssh_timeout,
                         &mut reason,
-                        verify_profile,
+                        opts.verify_profile,
                     )
                     .await
             {
@@ -2599,7 +2893,7 @@ impl ActivateSession<'_> {
         let prev_active_rc = match &recovery.terminal {
             RecoveryTerminal::RollbackFailed { code, .. } => {
                 let (_, active) = self
-                    .run_single_recovery_diagnostic(verify_profile, code.parse().unwrap_or(1))
+                    .run_single_recovery_diagnostic(opts.verify_profile, code.parse().unwrap_or(1))
                     .await;
                 if active {
                     code.parse().ok()
@@ -2855,20 +3149,7 @@ impl ActivateSession<'_> {
     }
 
     async fn cleanup_remote_tx_files(&self, mode: SshMode) {
-        let cmd = format!(
-            "export PATH={path}; \
-             systemctl stop {watchdog} 2>/dev/null || true; \
-             if ! systemctl is-active --quiet {watchdog} 2>/dev/null; then \
-               systemctl reset-failed {watchdog} {activate} 2>/dev/null || true; \
-               rm -f {cleanup}; \
-               {safe_rm_lock}; \
-             fi",
-            path = shell_quote(&self.path_env),
-            watchdog = shell_quote(&self.paths.watchdog_unit),
-            activate = shell_quote(&self.paths.activate_unit),
-            cleanup = self.paths.cleanup_without_lock_quoted(),
-            safe_rm_lock = safe_rm_lock_unlocked(&self.paths.lock_path, &self.req.run_id),
-        );
+        let cmd = build_watchdog_cleanup_cmd(&self.paths, &self.req.run_id, &self.path_env);
         let _ = self
             .ssh
             .run_privileged(
@@ -2952,6 +3233,48 @@ impl ActivateSession<'_> {
             })
         }
     }
+}
+
+struct WatchdogWaitOpts<'a> {
+    rollback_cmd: &'a str,
+    ssh_timeout: Duration,
+    verify_profile: bool,
+    watchdog_wait_secs: u64,
+    allow_fresh_retry: bool,
+}
+
+fn build_watchdog_cleanup_cmd(paths: &TxPaths, run_id: &str, path_env: &str) -> String {
+    // fail closed: only delete markers and lock when systemd reports inactive or failed
+    format!(
+        "export PATH={path}; \
+         systemctl stop {watchdog} 2>/dev/null || true; \
+         wd_state=$(systemctl show -p ActiveState --value {watchdog} 2>/dev/null || echo unknown); \
+         if [ \"$wd_state\" = 'inactive' ] || [ \"$wd_state\" = 'failed' ]; then \
+           systemctl reset-failed {watchdog} {activate} 2>/dev/null || true; \
+           rm -f {cleanup}; \
+           {safe_rm_lock}; \
+         fi",
+        path = shell_quote(path_env),
+        watchdog = shell_quote(&paths.watchdog_unit),
+        activate = shell_quote(&paths.activate_unit),
+        cleanup = paths.cleanup_without_lock_quoted(),
+        safe_rm_lock = safe_rm_lock_unlocked(&paths.lock_path, run_id),
+    )
+}
+
+fn build_no_rollback_cleanup_cmd(paths: &TxPaths, run_id: &str, path_env: &str) -> String {
+    // fail closed: keep the lock file unless systemd confirms the activation unit exited
+    format!(
+        "export PATH={path}; \
+         state=$(systemctl show -p ActiveState --value {unit} 2>/dev/null || echo unknown); \
+         if [ \"$state\" = 'inactive' ] || [ \"$state\" = 'failed' ]; then \
+           systemctl reset-failed {unit} 2>/dev/null || true; \
+           {safe_rm}; \
+         fi",
+        path = shell_quote(path_env),
+        unit = shell_quote(&paths.activate_unit),
+        safe_rm = safe_rm_lock_unlocked(&paths.lock_path, run_id),
+    )
 }
 
 async fn read_lock_held_error(
@@ -3048,7 +3371,10 @@ async fn run_managed_activation(
         path_env,
     );
     let ssh_timeout = match timeout_secs {
-        Some(s) => Some(Duration::from_secs(s + 15)),
+        Some(s) => Some(Duration::from_secs(
+            s.saturating_add(ACTIVATION_STOP_TIMEOUT_SECS)
+                .saturating_add(ACTIVATE_START_SLACK_SECS),
+        )),
         None => Some(Duration::from_secs(NO_ROLLBACK_SSH_TIMEOUT_SECS)),
     };
     let out = ssh
@@ -3084,7 +3410,9 @@ async fn verify_post_activation(
     req: &ActivateRequest,
     baseline: &SystemdBaseline,
     events: &EventSender,
+    stage: &tokio::sync::watch::Sender<&'static str>,
 ) -> Result<(), String> {
+    let _ = stage.send("fresh-ssh (waiting for SSH or auth slot)");
     events.emit(PlutoEvent::HostPhase {
         host: req.host_name.clone(),
         phase: HostPhase::Checking,
@@ -3097,7 +3425,7 @@ async fn verify_post_activation(
             "true",
             SshExecOpts {
                 mode: SshMode::Fresh,
-                timeout: Some(Duration::from_secs(15)),
+                timeout: Some(Duration::from_secs(FRESH_SSH_TIMEOUT_SECS)),
                 stream_logs: false,
                 privileged: false,
             },
@@ -3125,6 +3453,7 @@ async fn verify_post_activation(
     }
 
     if req.rollback_cfg.soak_secs > 0 {
+        let _ = stage.send("soak");
         events.emit(PlutoEvent::HostPhase {
             host: req.host_name.clone(),
             phase: HostPhase::Soaking,
@@ -3133,6 +3462,7 @@ async fn verify_post_activation(
         sleep(Duration::from_secs(req.rollback_cfg.soak_secs)).await;
     }
 
+    let _ = stage.send("systemd check");
     events.emit(PlutoEvent::HostPhase {
         host: req.host_name.clone(),
         phase: HostPhase::Checking,
@@ -3148,6 +3478,7 @@ async fn verify_post_activation(
     }
 
     if !req.checks.is_empty() {
+        let _ = stage.send("health checks");
         events.emit(PlutoEvent::HostPhase {
             host: req.host_name.clone(),
             phase: HostPhase::Checking,
@@ -3272,7 +3603,6 @@ mod tests {
             let watchdog_wake_file = root.join("watchdog.wake");
             let watchdog_pid_file = root.join("watchdog.pid");
             let watchdog_sleep_pid_file = root.join("watchdog-sleep.pid");
-            let watchdog_sleep_done_file = root.join("watchdog-sleep.done");
             let watchdog_status_file = root.join("watchdog.status");
             let watchdog_script_file = root.join("watchdog.sh");
             let activate_override = root.join("activate-override.sh");
@@ -3283,18 +3613,27 @@ mod tests {
                 &format!(
                     concat!(
                         "#!/bin/sh\n",
-                        "if [ \"${{PLUTO_WD_SLEEP:-0}}\" = '1' ] && [ ! -e {sleep_done} ]; then\n",
+                        "if [ \"${{PLUTO_WD_SLEEP:-0}}\" = '1' ]; then\n",
+                        "  if [ -e {wake} ]; then exit 0; fi\n",
                         "  echo $$ > {sleep_pid}\n",
-                        "  while [ ! -e {wake} ]; do\n",
-                        "    {real_sleep} 0.02\n",
-                        "  done\n",
-                        "  : > {sleep_done}\n",
+                        "  if [ \"$1\" = '1' ]; then\n",
+                        "    while [ ! -e {wake} ]; do\n",
+                        "      for m in {run_dir}/*.activate.finished {run_dir}/*.activate.failed {run_dir}/*.confirmed {run_dir}/*.rolledback.ok; do\n",
+                        "        if [ -e \"$m\" ]; then rm -f {sleep_pid}; exit 0; fi\n",
+                        "      done\n",
+                        "      {real_sleep} 0.02\n",
+                        "    done\n",
+                        "  else\n",
+                        "    while [ ! -e {wake} ]; do\n",
+                        "      {real_sleep} 0.02\n",
+                        "    done\n",
+                        "  fi\n",
                         "  rm -f {sleep_pid}\n",
                         "  exit 0\n",
                         "fi\n",
                         "exec {real_sleep} \"$@\"\n",
                     ),
-                    sleep_done = shell_quote(watchdog_sleep_done_file.to_str().unwrap()),
+                    run_dir = shell_quote(run_dir.to_str().unwrap()),
                     sleep_pid = shell_quote(watchdog_sleep_pid_file.to_str().unwrap()),
                     wake = shell_quote(watchdog_wake_file.to_str().unwrap()),
                     real_sleep = shell_quote(&real_sleep),
@@ -3492,6 +3831,7 @@ mod tests {
             ActivateEnv {
                 paths_override: Some(self.paths(tx_id)),
                 path_env: self.path_env.clone(),
+                verify_budget_override: None,
             }
         }
 
@@ -3614,7 +3954,7 @@ mod tests {
             action,
             rollback_cfg: MagicRollbackConfig {
                 enable: true,
-                confirm_timeout_secs: 60,
+                activate_timeout_secs: 60,
                 soak_secs: 0,
             },
             no_rollback,
@@ -3640,18 +3980,49 @@ mod tests {
 
     #[test]
     fn sanitizes_transaction_ids_and_computes_timeouts() {
+        use crate::config::{CheckKind, CheckOrigin};
+
         assert_eq!(sanitize_tx_id("20261201T19Z/nuc_01"), "20261201T19Z-nuc-01");
         assert_eq!(sanitize_tx_id(""), "tx");
-        assert_eq!(compute_activate_timeout(60, 10), Some(40));
-        assert_eq!(compute_activate_timeout(60, 0), Some(50));
-        assert_eq!(compute_activate_timeout(20, 0), Some(10));
-        assert_eq!(compute_activate_timeout(15, 0), Some(5));
-        assert_eq!(compute_activate_timeout(12, 0), None);
-        assert_eq!(compute_activate_timeout(15, 10), None);
-        for (confirm, soak) in [(60, 10), (120, 30), (25, 5), (15, 0)] {
-            let act = compute_activate_timeout(confirm, soak).unwrap();
-            assert!(act + ACTIVATION_STOP_TIMEOUT_SECS + soak + MIN_CHECK_BUDGET_SECS <= confirm);
+
+        let zero_cfg = MagicRollbackConfig {
+            enable: true,
+            activate_timeout_secs: 0,
+            soak_secs: 10,
+        };
+        assert_eq!(compute_watchdog_budgets(&zero_cfg, &BTreeMap::new()), None);
+
+        let default_cfg = MagicRollbackConfig {
+            enable: true,
+            activate_timeout_secs: 120,
+            soak_secs: 10,
+        };
+        let default_budgets = compute_watchdog_budgets(&default_cfg, &BTreeMap::new()).unwrap();
+        assert_eq!(default_budgets.activate_timeout_secs, 120);
+        assert_eq!(default_budgets.stage1_watchdog_secs, 138);
+        assert_eq!(default_budgets.verify_budget_secs, 45);
+        assert_eq!(default_budgets.stage2_watchdog_secs, 55);
+        assert_eq!(default_budgets.rollback_timeout_secs, 300);
+
+        let mut checks = BTreeMap::new();
+        for name in ["api", "db", "metrics"] {
+            checks.insert(
+                name.to_string(),
+                CheckConfig {
+                    kind: CheckKind::Http,
+                    origin: CheckOrigin::Remote,
+                    target: "http://127.0.0.1:8080".to_string(),
+                    expect_status: 200,
+                    timeout_secs: 10,
+                    retries: 3,
+                },
+            );
         }
+        let with_checks = compute_watchdog_budgets(&default_cfg, &checks).unwrap();
+        assert_eq!(with_checks.stage1_watchdog_secs, 138);
+        assert_eq!(with_checks.verify_budget_secs, 92);
+        assert_eq!(with_checks.stage2_watchdog_secs, 102);
+        assert_eq!(with_checks.rollback_timeout_secs, 300);
     }
 
     #[test]
@@ -3782,8 +4153,10 @@ exit 0
         let wd_script = build_watchdog_script(&WatchdogScriptOpts {
             paths: &paths,
             prev_system: harness.prev_sys.to_str().unwrap(),
+            expected_profile: harness.prev_sys.to_str().unwrap(),
             restore_profile: harness.prev_sys.to_str().unwrap(),
-            timeout_secs: 0,
+            stage1_secs: 0,
+            stage2_secs: 0,
             rollback_timeout_secs: 30,
             lock_json: r#"{"run_id":"r1"}"#,
             run_id: "r1",
@@ -3893,8 +4266,10 @@ exit 0
         let wd_script = build_watchdog_script(&WatchdogScriptOpts {
             paths: &paths,
             prev_system: harness.prev_sys.to_str().unwrap(),
+            expected_profile: harness.prev_sys.to_str().unwrap(),
             restore_profile: harness.prev_sys.to_str().unwrap(),
-            timeout_secs: 0,
+            stage1_secs: 0,
+            stage2_secs: 0,
             rollback_timeout_secs: 30,
             lock_json: r#"{"run_id":"r2"}"#,
             run_id: "r2",
@@ -4839,13 +5214,18 @@ esac
 
     #[tokio::test]
     async fn e2e_no_rollback_sigterm_emits_failed_phase_and_keeps_lock_while_unit_active() {
-        let harness = ShellHarness::new("exit 0", "exit 0");
+        let harness = ShellHarness::new("exit 0", "kill -TERM $PPID; exit 0");
         let tx_id = sanitize_tx_id("run-e2e-edge-06");
         let paths = harness.paths(&tx_id);
-        harness.set_activate_override(concat!(
-            "echo '          Finished with result: success' >&2\n",
-            "echo 'Main processes terminated with: code=killed, status=15/TERM' >&2\n",
-            "exit 0\n",
+        harness.set_activate_override(&format!(
+            concat!(
+                "\"$@\"\n",
+                "[ -f {lock} ] || {{ echo 'missing lock after sigterm' >&2; exit 99; }}\n",
+                "echo '          Finished with result: success' >&2\n",
+                "echo 'Main processes terminated with: code=killed, status=15/TERM' >&2\n",
+                "exit 0\n",
+            ),
+            lock = shell_quote(&paths.lock_path),
         ));
         let ssh_script = harness.write_fake_ssh("");
 
@@ -5188,6 +5568,582 @@ esac
         );
         assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.new_sys);
         assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.new_sys);
+        assert!(!Path::new(&paths.lock_path).exists());
+    }
+
+    #[test]
+    fn two_stage_watchdog_transitions_on_finished_and_skips_stage2_on_failed_or_timeout() {
+        let harness = ShellHarness::new(
+            "ln -sfn \"$PREV_SYS\" \"$CUR_LINK\"; exit 0",
+            "exit 0",
+        );
+
+        let done_paths = harness.paths("tx-2s-done");
+        fs::write(&done_paths.confirm_lock, "").unwrap();
+        let done_script = build_watchdog_script(&WatchdogScriptOpts {
+            paths: &done_paths,
+            prev_system: harness.prev_sys.to_str().unwrap(),
+            expected_profile: harness.prev_sys.to_str().unwrap(),
+            restore_profile: harness.prev_sys.to_str().unwrap(),
+            stage1_secs: 20,
+            stage2_secs: 1,
+            rollback_timeout_secs: 30,
+            lock_json: r#"{"run_id":"r-2s-1"}"#,
+            run_id: "r-2s-1",
+            path_env: &harness.path_env,
+        });
+        let t0 = Instant::now();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&done_script)
+            .spawn()
+            .unwrap();
+        while !Path::new(&done_paths.armed).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&done_paths.activate_finished, "").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let elapsed_done = t0.elapsed();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(Path::new(&done_paths.rolledback_ok).exists());
+        assert!(elapsed_done >= Duration::from_millis(900));
+        assert!(elapsed_done < Duration::from_secs(6), "elapsed: {elapsed_done:?}");
+
+        let fail_paths = harness.paths("tx-2s-fail");
+        fs::write(&fail_paths.confirm_lock, "").unwrap();
+        let fail_script = build_watchdog_script(&WatchdogScriptOpts {
+            paths: &fail_paths,
+            prev_system: harness.prev_sys.to_str().unwrap(),
+            expected_profile: harness.prev_sys.to_str().unwrap(),
+            restore_profile: harness.prev_sys.to_str().unwrap(),
+            stage1_secs: 20,
+            stage2_secs: 20,
+            rollback_timeout_secs: 30,
+            lock_json: r#"{"run_id":"r-2s-2"}"#,
+            run_id: "r-2s-2",
+            path_env: &harness.path_env,
+        });
+        let t1 = Instant::now();
+        let child2 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&fail_script)
+            .spawn()
+            .unwrap();
+        while !Path::new(&fail_paths.armed).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&fail_paths.activate_failed, "").unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        let elapsed_fail = t1.elapsed();
+        assert_eq!(out2.status.code(), Some(0));
+        assert!(Path::new(&fail_paths.rolledback_ok).exists());
+        assert!(elapsed_fail < Duration::from_secs(4), "elapsed: {elapsed_fail:?}");
+
+        let timeout_paths = harness.paths("tx-2s-timeout");
+        fs::write(&timeout_paths.confirm_lock, "").unwrap();
+        let timeout_script = build_watchdog_script(&WatchdogScriptOpts {
+            paths: &timeout_paths,
+            prev_system: harness.prev_sys.to_str().unwrap(),
+            expected_profile: harness.prev_sys.to_str().unwrap(),
+            restore_profile: harness.prev_sys.to_str().unwrap(),
+            stage1_secs: 1,
+            stage2_secs: 20,
+            rollback_timeout_secs: 30,
+            lock_json: r#"{"run_id":"r-2s-3"}"#,
+            run_id: "r-2s-3",
+            path_env: &harness.path_env,
+        });
+        let t2 = Instant::now();
+        let out3 = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&timeout_script)
+            .output()
+            .unwrap();
+        let elapsed_to = t2.elapsed();
+        assert_eq!(out3.status.code(), Some(0));
+        assert!(Path::new(&timeout_paths.rolledback_ok).exists());
+        assert!(elapsed_to < Duration::from_secs(4), "elapsed: {elapsed_to:?}");
+    }
+
+    #[test]
+    fn cleanup_and_probe_fail_closed_on_unknown_systemd_state() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        let run = root.join("run");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        ensure_flock_in(&bin);
+
+        let state_file = root.join("unit.state");
+        write_executable(
+            &bin.join("systemctl"),
+            &format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "if [ \"$1\" = 'show' ]; then\n",
+                    "  s=$(cat {sf} 2>/dev/null || true)\n",
+                    "  if [ \"$s\" = 'ERROR' ]; then exit 1; fi\n",
+                    "  printf '%s\\n' \"$s\"\n",
+                    "  exit 0\n",
+                    "fi\n",
+                    "exit 0\n",
+                ),
+                sf = shell_quote(state_file.to_str().unwrap()),
+            ),
+        );
+
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".to_string());
+        let path_env = format!("{}:{base_path}", bin.display());
+        let paths = TxPaths::in_dir(run.to_str().unwrap(), "tx-fc");
+        fs::write(&paths.lock_path, r#"{"run_id":"r-fc"}"#).unwrap();
+        fs::write(&paths.confirm_lock, "").unwrap();
+        fs::write(&paths.confirmed, "").unwrap();
+        fs::write(&paths.rollback_started, "").unwrap();
+
+        for unsafe_state in ["ERROR", "deactivating", "reloading", "active", "activating"] {
+            fs::write(&state_file, unsafe_state).unwrap();
+            let wd_cleanup = build_watchdog_cleanup_cmd(&paths, "r-fc", &path_env);
+            Command::new("/bin/sh").arg("-c").arg(&wd_cleanup).status().unwrap();
+            assert!(Path::new(&paths.lock_path).exists(), "state={unsafe_state}");
+            assert!(Path::new(&paths.confirm_lock).exists(), "state={unsafe_state}");
+
+            let norb_cleanup = build_no_rollback_cleanup_cmd(&paths, "r-fc", &path_env);
+            Command::new("/bin/sh").arg("-c").arg(&norb_cleanup).status().unwrap();
+            assert!(Path::new(&paths.lock_path).exists(), "state={unsafe_state}");
+
+            let probe_cmd = build_recovery_probe_cmd(&RecoveryProbeOpts {
+                paths: &paths,
+                expected_system: "/nix/store/prev",
+                expected_profile: None,
+                prev_boot_id: "boot-1",
+                require_marker: true,
+                path_env: &path_env,
+            });
+            let probe_out = Command::new("/bin/sh").arg("-c").arg(&probe_cmd).output().unwrap();
+            assert_eq!(
+                parse_recovery_probe_output(
+                    probe_out.status.code().unwrap_or(1),
+                    &String::from_utf8_lossy(&probe_out.stdout),
+                    &String::from_utf8_lossy(&probe_out.stderr),
+                    "/nix/store/prev",
+                ),
+                RecoveryProbe::InProgress,
+                "state={unsafe_state}"
+            );
+        }
+
+        fs::write(&state_file, "inactive").unwrap();
+        let wd_cleanup = build_watchdog_cleanup_cmd(&paths, "r-fc", &path_env);
+        Command::new("/bin/sh").arg("-c").arg(&wd_cleanup).status().unwrap();
+        assert!(!Path::new(&paths.lock_path).exists());
+        assert!(!Path::new(&paths.confirm_lock).exists());
+        assert!(!Path::new(&paths.confirmed).exists());
+    }
+
+    #[tokio::test]
+    async fn e2e_no_rollback_holds_real_flock_during_activation_and_blocks_concurrent_deploy() {
+        let dir_guard = TempDir::new().unwrap();
+        let probe_file = dir_guard.path().join("flock-probe-rc");
+        let harness = ShellHarness::new(
+            "exit 0",
+            &format!(
+                concat!(
+                    "lock=\"$(dirname \"$CUR_LINK\")/pluto.lock\"\n",
+                    "[ -f \"$lock\" ] || {{ echo 'missing' > {probe}; exit 1; }}\n",
+                    "(exec 8<\"$lock\"; flock -n 8)\n",
+                    "echo $? > {probe}\n",
+                    "ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"\n",
+                    "exit 0\n",
+                ),
+                probe = shell_quote(probe_file.to_str().unwrap()),
+            ),
+        );
+        let tx_id = sanitize_tx_id("run-e2e-norb-lock");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("norb-lock", &harness.new_sys, ApplyAction::Switch, true);
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::Committed);
+        assert_eq!(fs::read_to_string(&probe_file).unwrap().trim(), "1");
+        assert!(!Path::new(&paths.lock_path).exists());
+
+        let holder_ready = dir_guard.path().join("holder.ready");
+        let mut holder = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "export PATH={}; exec 9>>{}; flock 9; printf '{{\"engineer\":\"bob\",\"git_rev\":\"abc\",\"run_id\":\"other\",\"started_at\":\"2026-12-01T00:00:00Z\"}}\\n' > {}; : > {}; sleep 10",
+                shell_quote(&harness.path_env),
+                shell_quote(&paths.lock_path),
+                shell_quote(&paths.lock_path),
+                shell_quote(holder_ready.to_str().unwrap()),
+            ))
+            .spawn()
+            .unwrap();
+        while !holder_ready.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let err = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap_err();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(matches!(err, ActivateError::LockHeld { .. }), "got: {err}");
+        assert!(Path::new(&paths.lock_path).exists());
+    }
+
+    #[tokio::test]
+    async fn e2e_post_lock_generation_recheck_aborts_when_system_changes_after_preflight() {
+        for (label, action, no_rollback) in [
+            ("wd", ApplyAction::Switch, false),
+            ("boot", ApplyAction::Boot, false),
+            ("norb", ApplyAction::Switch, true),
+        ] {
+            for target_kind in ["current", "profile"] {
+                let harness = ShellHarness::new(
+                    "exit 0",
+                    "printf 'activated\\n' >> \"$INV_FILE\"; exit 0",
+                );
+                let other_sys = harness.root.join("other-system");
+                fs::create_dir_all(&other_sys).unwrap();
+                let tx_id = sanitize_tx_id(&format!("run-e2e-recheck-{label}-{target_kind}"));
+                let paths = harness.paths(&tx_id);
+                let mutated = harness.root.join(format!("mutated-{label}-{target_kind}"));
+                let link_to_mutate = if target_kind == "current" {
+                    &paths.current_system_link
+                } else {
+                    &paths.system_profile
+                };
+                let ssh_script = harness.write_fake_ssh(&format!(
+                    r#"
+case "$CMD" in
+  *CURRENT_SYSTEM=*)
+    /bin/sh -c "$CMD"
+    rc=$?
+    if [ ! -e {mutated} ]; then
+      : > {mutated}
+      ln -sfn {other} {link}
+    fi
+    exit "$rc"
+    ;;
+esac
+"#,
+                    mutated = shell_quote(mutated.to_str().unwrap()),
+                    other = shell_quote(other_sys.to_str().unwrap()),
+                    link = shell_quote(link_to_mutate),
+                ));
+
+                let (tx, _rx) = EventBus::channel();
+                let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+                let req = sample_request(label, &harness.new_sys, action, no_rollback);
+
+                let err = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("target system changed after preflight"),
+                    "mode={label} kind={target_kind}, got: {err}"
+                );
+                assert_eq!(harness.invocation_count(), 0, "mode={label} kind={target_kind}");
+                assert!(!Path::new(&paths.lock_path).exists(), "mode={label} kind={target_kind}");
+                let expected_prof = if target_kind == "profile" {
+                    &other_sys
+                } else {
+                    &harness.prev_sys
+                };
+                assert_eq!(
+                    fs::read_link(&paths.system_profile).unwrap(),
+                    *expected_prof,
+                    "mode={label} kind={target_kind}"
+                );
+                let expected_cur = if target_kind == "current" {
+                    &other_sys
+                } else {
+                    &harness.prev_sys
+                };
+                assert_eq!(
+                    fs::read_link(&paths.current_system_link).unwrap(),
+                    *expected_cur,
+                    "mode={label} kind={target_kind}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_no_rollback_nix_env_set_failure_aborts_before_activation() {
+        let harness = ShellHarness::new(
+            "exit 0",
+            "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; exit 0",
+        );
+        write_executable(
+            &harness.root.join("bin/nix-env"),
+            "#!/bin/sh\necho 'error: profile disk full' >&2\nexit 17\n",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-norb-nixenv-fail");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("norb-nixenv-fail", &harness.new_sys, ApplyAction::Switch, true);
+
+        let err = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("nix-env --set exited with 17: error: profile disk full"),
+            "got: {err}"
+        );
+        assert_eq!(harness.invocation_count(), 0);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.prev_sys);
+        assert!(!Path::new(&paths.lock_path).exists());
+    }
+
+    #[tokio::test]
+    async fn e2e_delayed_activation_refuses_to_start_after_watchdog_already_rolled_back() {
+        let harness = ShellHarness::new(
+            "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$PREV_SYS\" \"$CUR_LINK\"; exit 0",
+            "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; exit 0",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-delayed-act");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh(&format!(
+            r#"
+case "$CMD" in
+  *'--wait --pipe --unit='*)
+    : > {wake}
+    while [ -e {flag} ]; do sleep 0.02; done
+    ;;
+esac
+"#,
+            wake = shell_quote(harness.watchdog_wake_file.to_str().unwrap()),
+            flag = shell_quote(harness.watchdog_active_flag.to_str().unwrap()),
+        ));
+
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("delayed-act", &harness.new_sys, ApplyAction::Switch, false);
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::RolledBack);
+        assert!(
+            outcome
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("skipped: rollback watchdog already expired")),
+            "detail: {:?}",
+            outcome.detail
+        );
+        let calls = fs::read_to_string(&harness.invocations_file).unwrap();
+        assert!(!calls.lines().any(|l| l.starts_with("new ")), "calls: {calls}");
+        assert_eq!(calls.lines().filter(|l| l.starts_with("prev ")).count(), 1);
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.prev_sys);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert!(!Path::new(&paths.lock_path).exists());
+
+        let dir_guard = TempDir::new().unwrap();
+        let release_rb = dir_guard.path().join("release-rb");
+        let mid_harness = ShellHarness::new(
+            &format!(
+                concat!(
+                    "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"\n",
+                    "while [ ! -e {rel} ]; do sleep 0.02; done\n",
+                    "ln -sfn \"$PREV_SYS\" \"$CUR_LINK\"\n",
+                    "exit 0\n",
+                ),
+                rel = shell_quote(release_rb.to_str().unwrap()),
+            ),
+            "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; exit 0",
+        );
+        let mid_tx_id = sanitize_tx_id("run-e2e-delayed-mid");
+        let mid_paths = mid_harness.paths(&mid_tx_id);
+        let mid_ssh_script = mid_harness.write_fake_ssh(&format!(
+            r#"
+case "$CMD" in
+  *'--wait --pipe --unit='*)
+    : > {wake}
+    while [ ! -e {started} ]; do sleep 0.02; done
+    /bin/sh -c "$CMD"
+    rc=$?
+    : > {rel}
+    exit "$rc"
+    ;;
+esac
+"#,
+            wake = shell_quote(mid_harness.watchdog_wake_file.to_str().unwrap()),
+            started = shell_quote(&mid_paths.rollback_started),
+            rel = shell_quote(release_rb.to_str().unwrap()),
+        ));
+
+        let mid_ssh = SshClient::with_sh_script(mid_ssh_script, Some(tx.clone())).unwrap();
+        let mid_req = sample_request("delayed-mid", &mid_harness.new_sys, ApplyAction::Switch, false);
+        let mid_outcome = activate_host_with_env(&mid_ssh, &mid_req, &tx, mid_harness.env(&mid_tx_id))
+            .await
+            .unwrap();
+        assert_eq!(mid_outcome.status, ActivateStatus::RolledBack);
+        assert!(
+            mid_outcome
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("skipped: rollback watchdog already expired")),
+            "detail: {:?}",
+            mid_outcome.detail
+        );
+        let mid_calls = fs::read_to_string(&mid_harness.invocations_file).unwrap();
+        assert!(!mid_calls.lines().any(|l| l.starts_with("new ")), "calls: {mid_calls}");
+        assert_eq!(mid_calls.lines().filter(|l| l.starts_with("prev ")).count(), 1);
+        assert_eq!(
+            fs::read_link(&mid_paths.current_system_link).unwrap(),
+            mid_harness.prev_sys
+        );
+        assert!(!Path::new(&mid_paths.lock_path).exists());
+
+        let lock_only_harness = ShellHarness::new(
+            "exit 0",
+            "printf 'new %s\\n' \"$*\" >> \"$INV_FILE\"; exit 0",
+        );
+        let lock_only_paths = lock_only_harness.paths("tx-confirm-lock-only");
+        fs::write(&lock_only_paths.armed, "").unwrap();
+        fs::write(&lock_only_paths.confirm_lock, "").unwrap();
+        let holder_ready = dir_guard.path().join("confirm-holder.ready");
+        let mut holder = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "export PATH={}; exec 8>>{}; flock 8; : > {}; sleep 10",
+                shell_quote(&lock_only_harness.path_env),
+                shell_quote(&lock_only_paths.confirm_lock),
+                shell_quote(holder_ready.to_str().unwrap()),
+            ))
+            .spawn()
+            .unwrap();
+        while !holder_ready.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let act_cmd = build_managed_activation_cmd_with_path(
+            &lock_only_paths,
+            lock_only_harness.new_sys.to_str().unwrap(),
+            Some(30),
+            "test",
+            &lock_only_harness.path_env,
+        );
+        let act_out = Command::new("/bin/sh").arg("-c").arg(&act_cmd).output().unwrap();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert_eq!(act_out.status.code(), Some(124));
+        assert!(
+            String::from_utf8_lossy(&act_out.stderr).contains(WATCHDOG_SKIPPED_MARKER),
+            "stderr: {}",
+            String::from_utf8_lossy(&act_out.stderr)
+        );
+        assert_eq!(lock_only_harness.invocation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_verify_timeout_triggers_rollback_before_watchdog_commit_margin() {
+        use crate::config::{CheckKind, CheckOrigin};
+
+        let harness = ShellHarness::new(
+            "printf 'prev %s\\n' \"$*\" >> \"$INV_FILE\"; ln -sfn \"$PREV_SYS\" \"$CUR_LINK\"; exit 0",
+            "if [ \"$1\" = 'test' ]; then ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; fi; exit 0",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-verify-to");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh("");
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let mut req = sample_request("verify-to", &harness.new_sys, ApplyAction::Switch, false);
+        req.checks.insert(
+            "slow-local".to_string(),
+            CheckConfig {
+                kind: CheckKind::Command,
+                origin: CheckOrigin::Local,
+                target: "sleep 10".to_string(),
+                expect_status: 200,
+                timeout_secs: 10,
+                retries: 1,
+            },
+        );
+        let mut env = harness.env(&tx_id);
+        env.verify_budget_override = Some(Duration::from_millis(1500));
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, env).await.unwrap();
+        assert_eq!(outcome.status, ActivateStatus::RolledBack);
+        let detail = outcome.detail.unwrap();
+        assert!(
+            detail.contains("post-activation verification timed out"),
+            "got: {detail}"
+        );
+        assert!(detail.contains("during health checks"), "got: {detail}");
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.prev_sys);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert!(!Path::new(&paths.lock_path).exists());
+        assert!(!harness.watchdog_active_flag.exists());
+    }
+
+    #[tokio::test]
+    async fn e2e_profile_mismatch_after_reboot_triggers_fresh_controller_retry() {
+        let harness = ShellHarness::new(
+            concat!(
+                "printf '%s\\n' \"$1\" >> \"$INV_FILE\"\n",
+                "if [ \"$1\" = 'test' ]; then ln -sfn \"$PREV_SYS\" \"$CUR_LINK\"; fi\n",
+                "exit 0\n",
+            ),
+            "if [ \"$1\" = 'test' ]; then ln -sfn \"$NEW_SYS\" \"$CUR_LINK\"; fi; exit 0",
+        );
+        let tx_id = sanitize_tx_id("run-e2e-prof-mismatch");
+        let paths = harness.paths(&tx_id);
+        let ssh_script = harness.write_fake_ssh(&format!(
+            r#"
+case "$CMD" in
+  *PLUTO_COMMIT_FAILED:*)
+    nix-env -p {prof} --set {new_sys}
+    ln -sfn {prev_sys} {cur}
+    printf 'boot-2\n' > {boot_id}
+    systemctl stop {wd} 2>/dev/null || true
+    rm -f {markers} {confirm_lock} {lock}
+    echo "Connection reset by peer" >&2
+    exit 255
+    ;;
+  *PLUTO_CONTROLLER_ROLLBACK_DONE:*)
+    if [ "$FRESH" -eq 0 ]; then
+      echo "mux dead after reboot" >&2
+      exit 255
+    fi
+    ;;
+esac
+"#,
+            prof = shell_quote(&paths.system_profile),
+            new_sys = shell_quote(harness.new_sys.to_str().unwrap()),
+            prev_sys = shell_quote(harness.prev_sys.to_str().unwrap()),
+            cur = shell_quote(&paths.current_system_link),
+            boot_id = shell_quote(&paths.boot_id_path),
+            wd = shell_quote(&paths.watchdog_unit),
+            markers = paths.tx_markers_quoted(),
+            confirm_lock = shell_quote(&paths.confirm_lock),
+            lock = shell_quote(&paths.lock_path),
+        ));
+
+        let (tx, _rx) = EventBus::channel();
+        let ssh = SshClient::with_sh_script(ssh_script, Some(tx.clone())).unwrap();
+        let req = sample_request("prof-mm", &harness.new_sys, ApplyAction::Switch, false);
+
+        let outcome = activate_host_with_env(&ssh, &req, &tx, harness.env(&tx_id))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, ActivateStatus::RolledBack);
+        assert_eq!(fs::read_link(&paths.system_profile).unwrap(), harness.prev_sys);
+        assert_eq!(fs::read_link(&paths.current_system_link).unwrap(), harness.prev_sys);
+        let calls = fs::read_to_string(&harness.invocations_file).unwrap();
+        assert!(calls.lines().any(|l| l == "boot"), "expected boot restore, got: {calls}");
         assert!(!Path::new(&paths.lock_path).exists());
     }
 }

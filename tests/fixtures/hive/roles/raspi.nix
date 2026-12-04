@@ -4,6 +4,6 @@
   deployment = {
     buildOnTarget = lib.mkDefault true;
     tags = [ "raspi" "arm64" ];
-    magicRollback.confirmTimeoutSecs = lib.mkDefault 120;
+    magicRollback.activateTimeoutSecs = lib.mkDefault 180;
   };
 }

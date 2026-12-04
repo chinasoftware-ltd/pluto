@@ -1,14 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::config::{CheckConfig, CheckKind, CheckOrigin};
 use crate::error::SshError;
 use crate::events::{EventSender, PlutoEvent};
 use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget, shell_quote};
+
+const MAX_CONCURRENT_REMOTE_CHECKS: usize = 6;
+const REMOTE_CHECK_SSH_OVERHEAD_SECS: u64 = 5;
 
 /// Pre-activation systemd snapshot used to detect regressions after activation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -256,20 +262,101 @@ pub async fn verify_systemd_post_soak(
     Ok(outcomes)
 }
 
-/// Runs all custom `deployment.checks` configured for a host and emits `HostCheckResult` events.
+/// Returns the worst-case runtime in seconds for a single custom check including retries.
+pub fn check_worst_case_secs(cfg: &CheckConfig) -> u64 {
+    let attempts = u64::from(cfg.retries.max(1));
+    let per_attempt = match cfg.origin {
+        CheckOrigin::Remote => cfg.timeout_secs.max(1).saturating_add(REMOTE_CHECK_SSH_OVERHEAD_SECS),
+        CheckOrigin::Local => cfg.timeout_secs.max(1),
+    };
+    attempts
+        .saturating_mul(per_attempt)
+        .saturating_add(attempts.saturating_sub(1))
+}
+
+/// Returns the worst-case runtime in seconds for running all `checks` concurrently.
+pub fn max_custom_checks_secs(checks: &BTreeMap<String, CheckConfig>) -> u64 {
+    let mut remote = Vec::new();
+    let mut local_max = 0u64;
+    for cfg in checks.values() {
+        let secs = check_worst_case_secs(cfg);
+        match cfg.origin {
+            CheckOrigin::Remote => remote.push(secs),
+            CheckOrigin::Local => local_max = local_max.max(secs),
+        }
+    }
+    let remote_bound = if remote.is_empty() {
+        0
+    } else if remote.len() <= MAX_CONCURRENT_REMOTE_CHECKS {
+        remote.iter().copied().max().unwrap_or(0)
+    } else {
+        let max_d = remote.iter().copied().max().unwrap_or(0);
+        let sum = remote.iter().copied().fold(0u64, u64::saturating_add);
+        let k = MAX_CONCURRENT_REMOTE_CHECKS as u64;
+        sum.saturating_add((k - 1).saturating_mul(max_d)).div_ceil(k)
+    };
+    remote_bound.max(local_max)
+}
+
+/// Runs all custom `deployment.checks` concurrently and emits `HostCheckResult` events.
 pub async fn run_custom_checks(
     ssh: &SshClient,
     target: &SshTarget,
     checks: &BTreeMap<String, CheckConfig>,
     events: &EventSender,
 ) -> Vec<CheckOutcome> {
-    let mut outcomes = Vec::with_capacity(checks.len());
-    for (name, cfg) in checks {
-        let outcome = run_single_check_with_retries(ssh, target, name, cfg).await;
-        emit_check_result(events, &target.name, &outcome);
-        outcomes.push(outcome);
+    if checks.is_empty() {
+        return Vec::new();
     }
-    outcomes
+
+    let remote_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_CHECKS));
+    let mut tasks = JoinSet::new();
+    let mut task_info = HashMap::new();
+
+    for (idx, (name, cfg)) in checks.iter().enumerate() {
+        let ssh = ssh.clone();
+        let target = target.clone();
+        let name_owned = name.clone();
+        let cfg = cfg.clone();
+        let sem = Arc::clone(&remote_sem);
+
+        let abort = tasks.spawn(async move {
+            let _permit = if cfg.origin == CheckOrigin::Remote {
+                Some(sem.acquire().await.expect("semaphore not closed"))
+            } else {
+                None
+            };
+            let outcome = run_single_check_with_retries(&ssh, &target, &name_owned, &cfg).await;
+            (idx, outcome)
+        });
+        task_info.insert(abort.id(), (idx, name.clone()));
+    }
+
+    let mut indexed = Vec::with_capacity(checks.len());
+    while let Some(res) = tasks.join_next_with_id().await {
+        let (idx, outcome) = match res {
+            Ok((_, pair)) => pair,
+            Err(err) => {
+                let (idx, name) = task_info
+                    .remove(&err.id())
+                    .unwrap_or_else(|| (usize::MAX, "unknown".to_string()));
+                (
+                    idx,
+                    CheckOutcome {
+                        name,
+                        passed: false,
+                        elapsed_ms: 0,
+                        message: format!("check task failed: {err}"),
+                    },
+                )
+            }
+        };
+        emit_check_result(events, &target.name, &outcome);
+        indexed.push((idx, outcome));
+    }
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
 fn emit_check_result(events: &EventSender, host: &str, outcome: &CheckOutcome) {
@@ -368,24 +455,30 @@ async fn run_single_check_attempt(
         }
         (CheckKind::Tcp, CheckOrigin::Remote) => {
             let (host, port) = parse_tcp_target(&cfg.target)?;
+            let secs = timeout.as_secs().max(1);
             let bash_cmd = format!("exec 3<>/dev/tcp/{}/{}", host, port);
             let cmd = format!(
-                "timeout {} bash -c {}",
-                timeout.as_secs().max(1),
+                "timeout -k 1 {secs} bash -c {}",
                 shell_quote(&bash_cmd)
             );
             let out = run_remote_check(ssh, target, &cmd, timeout).await?;
             if out.exit_code == 0 {
                 Ok(format!("connected to {host}:{port}"))
+            } else if matches!(out.exit_code, 124 | 137) {
+                Err(format!("TCP connect to {host}:{port} timed out after {secs}s"))
             } else {
                 Err(format_remote_err(&out))
             }
         }
         (CheckKind::Systemd, CheckOrigin::Remote) => {
-            let cmd = format!("systemctl is-active --quiet {}", shell_quote(&cfg.target));
+            let secs = timeout.as_secs().max(1);
+            let inner = format!("systemctl is-active --quiet {}", shell_quote(&cfg.target));
+            let cmd = remote_timeout_wrap(secs, &inner);
             let out = run_remote_check(ssh, target, &cmd, timeout).await?;
             if out.exit_code == 0 {
                 Ok(format!("{} active", cfg.target))
+            } else if matches!(out.exit_code, 124 | 137) {
+                Err(format!("systemd check '{}' timed out after {secs}s", cfg.target))
             } else {
                 Err(format!("{} is not active", cfg.target))
             }
@@ -395,15 +488,25 @@ async fn run_single_check_attempt(
         }
         (CheckKind::Command, CheckOrigin::Local) => run_local_command(&cfg.target, timeout).await,
         (CheckKind::Command, CheckOrigin::Remote) => {
-            let cmd = format!("sh -c {}", shell_quote(&cfg.target));
+            let secs = timeout.as_secs().max(1);
+            let inner = format!("sh -c {}", shell_quote(&cfg.target));
+            let cmd = remote_timeout_wrap(secs, &inner);
             let out = run_remote_check(ssh, target, &cmd, timeout).await?;
             if out.exit_code == 0 {
                 Ok("command exited 0".to_string())
+            } else if matches!(out.exit_code, 124 | 137) {
+                Err(format!("command timed out after {secs}s"))
             } else {
                 Err(format_remote_err(&out))
             }
         }
     }
+}
+
+fn remote_timeout_wrap(secs: u64, cmd: &str) -> String {
+    format!(
+        "if command -v timeout >/dev/null 2>&1; then timeout -k 1 {secs} {cmd}; else {cmd}; fi"
+    )
 }
 
 async fn run_remote_check(
@@ -417,7 +520,7 @@ async fn run_remote_check(
         cmd,
         SshExecOpts {
             mode: SshMode::Multiplexed,
-            timeout: Some(timeout + Duration::from_secs(5)),
+            timeout: Some(timeout + Duration::from_secs(REMOTE_CHECK_SSH_OVERHEAD_SECS)),
             stream_logs: false,
             privileged: false,
         },
@@ -558,5 +661,141 @@ mod tests {
         assert!(parse_tcp_target("missing-port").is_err());
         assert!(parse_tcp_target("127.0.0.1;rm:80").is_err());
         assert!(parse_tcp_target("127.0.0.1:99999").is_err());
+    }
+
+    #[test]
+    fn computes_concurrent_check_budget_for_local_and_remote_checks() {
+        let make = |origin, timeout_secs, retries| CheckConfig {
+            kind: CheckKind::Command,
+            origin,
+            target: "true".to_string(),
+            expect_status: 200,
+            timeout_secs,
+            retries,
+        };
+
+        assert_eq!(check_worst_case_secs(&make(CheckOrigin::Remote, 10, 3)), 47);
+        assert_eq!(check_worst_case_secs(&make(CheckOrigin::Local, 10, 3)), 32);
+        assert_eq!(max_custom_checks_secs(&BTreeMap::new()), 0);
+
+        let mut six_remote = BTreeMap::new();
+        for idx in 0..6 {
+            six_remote.insert(format!("r{idx}"), make(CheckOrigin::Remote, 10, 3));
+        }
+        assert_eq!(max_custom_checks_secs(&six_remote), 47);
+
+        let mut seven_remote = six_remote;
+        seven_remote.insert("r6".to_string(), make(CheckOrigin::Remote, 10, 3));
+        assert_eq!(max_custom_checks_secs(&seven_remote), 94);
+
+        seven_remote.insert("slow-local".to_string(), make(CheckOrigin::Local, 120, 1));
+        assert_eq!(max_custom_checks_secs(&seven_remote), 120);
+    }
+
+    #[tokio::test]
+    async fn run_custom_checks_executes_checks_concurrently_in_sorted_order() {
+        use crate::events::EventBus;
+
+        let mut checks = BTreeMap::new();
+        for name in ["c-third", "a-first", "b-second"] {
+            checks.insert(
+                name.to_string(),
+                CheckConfig {
+                    kind: CheckKind::Command,
+                    origin: CheckOrigin::Local,
+                    target: "sleep 0.25".to_string(),
+                    expect_status: 200,
+                    timeout_secs: 5,
+                    retries: 1,
+                },
+            );
+        }
+
+        let (tx, mut rx) = EventBus::channel();
+        let ssh = SshClient::new(None, None).unwrap();
+        let target = SshTarget {
+            name: "local".to_string(),
+            host: "127.0.0.1".to_string(),
+            user: None,
+            port: None,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
+        };
+
+        let started = Instant::now();
+        let outcomes = run_custom_checks(&ssh, &target, &checks, &tx).await;
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_millis(650), "elapsed: {elapsed:?}");
+        assert_eq!(
+            outcomes.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+            vec!["a-first", "b-second", "c-third"]
+        );
+        assert!(outcomes.iter().all(|o| o.passed));
+        drop(tx);
+        let mut emitted = 0usize;
+        while rx.recv().await.is_some() {
+            emitted += 1;
+        }
+        assert_eq!(emitted, 3);
+    }
+
+    #[tokio::test]
+    async fn remote_check_timeout_exit_codes_report_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("fake-ssh-timeout.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 124\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let ssh = SshClient::with_sh_script(script, None).unwrap();
+        let target = SshTarget {
+            name: "node-1".to_string(),
+            host: "127.0.0.1".to_string(),
+            user: Some("root".to_string()),
+            port: None,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
+        };
+
+        let systemd_cfg = CheckConfig {
+            kind: CheckKind::Systemd,
+            origin: CheckOrigin::Remote,
+            target: "nginx.service".to_string(),
+            expect_status: 200,
+            timeout_secs: 7,
+            retries: 1,
+        };
+        let systemd_err = run_single_check_attempt(
+            &ssh,
+            &target,
+            &systemd_cfg,
+            Duration::from_secs(systemd_cfg.timeout_secs),
+        )
+        .await
+        .unwrap_err();
+        assert!(systemd_err.contains("timed out after 7s"), "got: {systemd_err}");
+        assert!(!systemd_err.contains("is not active"), "got: {systemd_err}");
+
+        let cmd_cfg = CheckConfig {
+            kind: CheckKind::Command,
+            origin: CheckOrigin::Remote,
+            target: "sleep 30".to_string(),
+            expect_status: 200,
+            timeout_secs: 5,
+            retries: 1,
+        };
+        let cmd_err = run_single_check_attempt(
+            &ssh,
+            &target,
+            &cmd_cfg,
+            Duration::from_secs(cmd_cfg.timeout_secs),
+        )
+        .await
+        .unwrap_err();
+        assert!(cmd_err.contains("command timed out after 5s"), "got: {cmd_err}");
     }
 }

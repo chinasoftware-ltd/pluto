@@ -767,9 +767,9 @@ fn validate_rollback_windows(
         return Ok(());
     }
     for item in plan_items {
-        let cfg = &node_meta[&item.host].magic_rollback;
-        if cfg.enable {
-            activate::validate_rollback_window(&item.host, cfg)?;
+        let meta = &node_meta[&item.host];
+        if meta.magic_rollback.enable {
+            activate::validate_rollback_window(&item.host, &meta.magic_rollback, &meta.checks)?;
         }
     }
     Ok(())
@@ -1125,7 +1125,7 @@ mod tests {
                 attic: None,
                 magic_rollback: MagicRollbackConfig {
                     enable: true,
-                    confirm_timeout_secs: 5,
+                    activate_timeout_secs: 0,
                     soak_secs: 10,
                 },
                 watch_units: Vec::new(),
@@ -1186,7 +1186,7 @@ mod tests {
             attic: None,
             magic_rollback: MagicRollbackConfig {
                 enable: true,
-                confirm_timeout_secs: 60,
+                activate_timeout_secs: 120,
                 soak_secs: 10,
             },
             watch_units: Vec::new(),
