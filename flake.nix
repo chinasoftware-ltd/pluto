@@ -212,6 +212,38 @@
             default = { ... }: { };
           }).meta;
 
+          rolloutTypoCheck = builtins.tryEval (mkHive {
+            meta = {
+              nixpkgs = nixpkgs;
+              rollout.waveMaxFailures = 1;
+            };
+          }).meta.rollout;
+
+          rolloutNullHive = mkHive {
+            meta = {
+              nixpkgs = nixpkgs;
+              rollout = {
+                canary = 1;
+                maxFailures = null;
+              };
+            };
+          };
+
+          rolloutInvalidChecks = map
+            (rollout: builtins.tryEval (mkHive {
+              meta = {
+                nixpkgs = nixpkgs;
+                inherit rollout;
+              };
+            }).meta.rollout)
+            [
+              1
+              { concurrency = 0; }
+              { canary = -1; }
+              { maxFailures = -1; }
+              { maxFailures = "bad"; }
+            ];
+
           expectedRev = self.rev or self.dirtyRev or "dirty";
 
           assertions = [
@@ -221,11 +253,14 @@
             (multiHive.meta.attic.cache == "fleet")
             (multiHive.meta.buildLocal == null)
             (multiHive.meta.rollout.concurrency == 8)
-            (multiHive.meta.rollout.canaryMaxFailures == 0)
-            (multiHive.meta.rollout.waveMaxFailures == 1)
+            (multiHive.meta.rollout.canary == 1)
+            (multiHive.meta.rollout.maxFailures == 1)
 
             (singleHive.meta.name == "single-builder")
             (singleHive.meta.builder == "ssh://builder.vpn.internal")
+            (singleHive.meta.rollout.concurrency == 16)
+            (singleHive.meta.rollout.canary == 1)
+            (singleHive.meta.rollout.maxFailures == 0)
             (singleHive.nodeMeta.web-01.host == "web-01")
             (singleHive.nodeMeta.web-01.user == null)
             (singleHive.nodeMeta.web-01.port == null)
@@ -285,7 +320,13 @@
             (wrappedHive.nodeMeta.tagged-host.host == "tagged.custom.internal")
             (wrappedHive.nodeMeta.tagged-host.tags == [ "existing" ])
 
+            (rolloutNullHive.meta.rollout.concurrency == 16)
+            (rolloutNullHive.meta.rollout.canary == 1)
+            (rolloutNullHive.meta.rollout.maxFailures == null)
+
             (!typoCheck.success)
+            (!rolloutTypoCheck.success)
+            (lib.all (c: !c.success) rolloutInvalidChecks)
           ];
 
           allOk = lib.all (x: x) assertions;

@@ -99,6 +99,7 @@ pub fn render_plan_view(
             density: GridDensity::Auto,
             filter: params.filter,
             tick: params.tick,
+            is_replay: false,
             theme: params.theme,
         };
         render_host_grid(frame, area, state, grid_params, hits);

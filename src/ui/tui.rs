@@ -417,6 +417,7 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &AppState, ui: &mut TuiState, 
             density: ui.density,
             filter: &ui.filter_text,
             tick: ui.tick,
+            is_replay: ui.is_replay,
             theme,
         };
 
@@ -930,7 +931,7 @@ fn handle_main_key(key: KeyEvent, state: &AppState, ui: &mut TuiState) -> Vec<Tu
         KeyCode::Char('w') => {
             ui.popup = Some(ActivePopup::WaveControl {
                 selected_idx: 0,
-                confirm_override: None,
+                confirm_continue: None,
             });
             Vec::new()
         }
@@ -1002,10 +1003,10 @@ fn handle_popup_key(key: KeyEvent, state: &AppState, ui: &mut TuiState) -> Vec<T
         ),
         ActivePopup::WaveControl {
             selected_idx,
-            confirm_override,
+            confirm_continue,
         } => {
             let (updated, ctrl) =
-                handle_wave_popup_key(key, state, selected_idx, confirm_override, ui);
+                handle_wave_popup_key(key, state, selected_idx, confirm_continue, ui);
             actions.extend(ctrl);
             updated
         }
@@ -1119,32 +1120,35 @@ fn handle_wave_popup_key(
     key: KeyEvent,
     state: &AppState,
     mut selected_idx: usize,
-    mut confirm_override: Option<i32>,
+    mut confirm_continue: Option<i32>,
     ui: &mut TuiState,
 ) -> (Option<ActivePopup>, Vec<TuiAction>) {
     let waves: Vec<_> = state.waves.values().collect();
-    if let Some(wave_id) = confirm_override {
+    if let Some(wave_id) = confirm_continue {
         return match key.code {
-            KeyCode::Char('y' | 'Y') => (
-                Some(ActivePopup::WaveControl {
-                    selected_idx,
-                    confirm_override: None,
-                }),
-                vec![TuiAction::SendControl(ControlMsg::OverrideCircuitBreaker {
-                    wave: wave_id,
-                })],
-            ),
+            KeyCode::Char('y' | 'Y') => {
+                ui.paused = false;
+                (
+                    Some(ActivePopup::WaveControl {
+                        selected_idx,
+                        confirm_continue: None,
+                    }),
+                    vec![TuiAction::SendControl(ControlMsg::ContinueWave {
+                        wave: wave_id,
+                    })],
+                )
+            }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => (
                 Some(ActivePopup::WaveControl {
                     selected_idx,
-                    confirm_override: None,
+                    confirm_continue: None,
                 }),
                 Vec::new(),
             ),
             _ => (
                 Some(ActivePopup::WaveControl {
                     selected_idx,
-                    confirm_override: Some(wave_id),
+                    confirm_continue: Some(wave_id),
                 }),
                 Vec::new(),
             ),
@@ -1173,13 +1177,14 @@ fn handle_wave_popup_key(
             actions.push(TuiAction::SendControl(msg));
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
+            ui.paused = false;
             actions.push(TuiAction::SendControl(ControlMsg::AdvancePausedWave));
         }
-        KeyCode::Char('o') => {
+        KeyCode::Char('c') => {
             if let Some(w) = waves.get(selected_idx)
-                && w.status == WaveStatus::CircuitBreakerTripped
+                && w.status == WaveStatus::Stopped
             {
-                confirm_override = Some(w.wave);
+                confirm_continue = Some(w.wave);
             }
         }
         KeyCode::Char('a') => {
@@ -1191,7 +1196,7 @@ fn handle_wave_popup_key(
     (
         Some(ActivePopup::WaveControl {
             selected_idx,
-            confirm_override,
+            confirm_continue,
         }),
         actions,
     )
@@ -1579,7 +1584,7 @@ mod tests {
         }));
         state.apply(&stamp(PlutoEvent::WaveState {
             wave: 1,
-            status: WaveStatus::CircuitBreakerTripped,
+            status: WaveStatus::Stopped,
             ok: 0,
             failed: 0,
             rolled_back: 1,
@@ -1719,10 +1724,10 @@ mod tests {
 
         ui.popup = Some(ActivePopup::WaveControl {
             selected_idx: 1,
-            confirm_override: Some(1),
+            confirm_continue: Some(1),
         });
         term.draw(|f| render_frame(f, &apply_state, &mut ui, &theme)).unwrap();
-        assert!(buffer_text(&term).contains("Override circuit breaker on Wave 1"));
+        assert!(buffer_text(&term).contains("Continue wave 1 despite failures?"));
 
         ui.popup = Some(ActivePopup::AbortConfirm);
         term.draw(|f| render_frame(f, &apply_state, &mut ui, &theme)).unwrap();
@@ -1745,6 +1750,7 @@ mod tests {
 
         let actions = handle_key_event(KeyEvent::from(KeyCode::Char('p')), &state, &mut ui);
         assert_eq!(actions, vec![TuiAction::SendControl(ControlMsg::PauseWaves)]);
+        assert!(ui.paused);
 
         let _ = handle_key_event(KeyEvent::from(KeyCode::Char('f')), &state, &mut ui);
         assert_eq!(ui.selected_host.as_deref(), Some("nuc-01"));
@@ -1764,12 +1770,21 @@ mod tests {
 
         let _ = handle_key_event(KeyEvent::from(KeyCode::Char('w')), &state, &mut ui);
         let _ = handle_key_event(KeyEvent::from(KeyCode::Char('j')), &state, &mut ui);
-        let _ = handle_key_event(KeyEvent::from(KeyCode::Char('o')), &state, &mut ui);
-        let override_act = handle_key_event(KeyEvent::from(KeyCode::Char('y')), &state, &mut ui);
+        let _ = handle_key_event(KeyEvent::from(KeyCode::Char('c')), &state, &mut ui);
+        let continue_act = handle_key_event(KeyEvent::from(KeyCode::Char('y')), &state, &mut ui);
         assert_eq!(
-            override_act,
-            vec![TuiAction::SendControl(ControlMsg::OverrideCircuitBreaker { wave: 1 })]
+            continue_act,
+            vec![TuiAction::SendControl(ControlMsg::ContinueWave { wave: 1 })]
         );
+        assert!(!ui.paused);
+        let _ = handle_key_event(KeyEvent::from(KeyCode::Char('p')), &state, &mut ui);
+        assert!(ui.paused);
+        let adv_act = handle_key_event(KeyEvent::from(KeyCode::Enter), &state, &mut ui);
+        assert_eq!(
+            adv_act,
+            vec![TuiAction::SendControl(ControlMsg::AdvancePausedWave)]
+        );
+        assert!(!ui.paused);
         let _ = handle_key_event(KeyEvent::from(KeyCode::Esc), &state, &mut ui);
         assert!(ui.popup.is_none());
 
@@ -1797,5 +1812,60 @@ mod tests {
             &mut ui,
         );
         assert!(matches!(ui.popup, Some(ActivePopup::HostInspector { tab: 2, .. })));
+    }
+
+    #[test]
+    fn renders_auto_canary_wave_and_hides_continue_hint_on_replay() {
+        let mut state = AppState::default();
+        state.apply(&stamp(PlutoEvent::RunStarted {
+            run_id: "r2".into(),
+            hive: "prod".into(),
+            git_rev: "abc".into(),
+            mode: DeployMode::Apply,
+        }));
+        for name in ["alpha", "beta"] {
+            state.apply(&stamp(PlutoEvent::HostDiscovered {
+                host: name.into(),
+                wave: 1,
+                arch: "x86_64-linux".into(),
+                build_on_target: false,
+            }));
+        }
+        state.apply(&stamp(PlutoEvent::HostWaveAssigned {
+            host: "alpha".into(),
+            wave: 0,
+        }));
+        state.apply(&stamp(PlutoEvent::HostPhase {
+            host: "alpha".into(),
+            phase: HostPhase::Failed,
+            detail: Some("boom".into()),
+        }));
+        state.apply(&stamp(PlutoEvent::WaveState {
+            wave: 0,
+            status: WaveStatus::Stopped,
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+        }));
+
+        let theme = Theme::new(true);
+        let mut live_ui = TuiState::new(false);
+        let mut live_term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        live_term
+            .draw(|f| render_frame(f, &state, &mut live_ui, &theme))
+            .unwrap();
+        let live_screen = buffer_text(&live_term);
+        assert!(live_screen.contains("Wave 0 (Canary)"));
+        assert!(live_screen.contains("Wave stopped (w to continue)"));
+
+        let mut replay_ui = TuiState::new(true);
+        let mut replay_term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        replay_term
+            .draw(|f| render_frame(f, &state, &mut replay_ui, &theme))
+            .unwrap();
+        let replay_screen = buffer_text(&replay_term);
+        assert!(replay_screen.contains("Wave 0 (Canary)"));
+        assert!(replay_screen.contains("wave stopped"));
+        assert!(!replay_screen.contains("w to continue"));
     }
 }

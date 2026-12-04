@@ -1060,8 +1060,8 @@ mod tests {
             audit: AuditHiveConfig::default(),
             rollout: RolloutConfig {
                 concurrency: 4,
-                canary_max_failures: 0,
-                wave_max_failures: 1,
+                canary: 1,
+                max_failures: Some(0),
             },
         }
     }

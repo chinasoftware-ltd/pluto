@@ -164,14 +164,16 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub concurrency: Option<usize>,
 
+    /// Number of canary hosts in wave 0 (defaults to hive rollout.canary, 0 disables auto-canary).
     #[arg(long)]
     pub canary: Option<usize>,
 
     #[arg(long)]
     pub batch_size: Option<usize>,
 
-    #[arg(long)]
-    pub max_failures: Option<usize>,
+    /// Allowed failures per wave after wave 0 before stopping (`N` or `unlimited`).
+    #[arg(long, value_name = "N|unlimited")]
+    pub max_failures: Option<MaxFailures>,
 
     #[arg(long)]
     pub pause_between_waves: bool,
@@ -181,9 +183,36 @@ pub struct ApplyArgs {
 
     #[arg(long)]
     pub no_rollback: bool,
+}
 
-    #[arg(long)]
-    pub fail_fast: bool,
+/// CLI value for `--max-failures` (`N` or `unlimited`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxFailures {
+    Count(usize),
+    Unlimited,
+}
+
+impl std::str::FromStr for MaxFailures {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("unlimited") {
+            return Ok(Self::Unlimited);
+        }
+        s.parse::<usize>()
+            .map(Self::Count)
+            .map_err(|_| format!("expected a non-negative integer or 'unlimited', got '{s}'"))
+    }
+}
+
+impl MaxFailures {
+    /// Converts the CLI override into `Option<usize>` where `None` means unlimited.
+    pub fn as_option(self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(n),
+            Self::Unlimited => None,
+        }
+    }
 }
 
 /// NixOS activation mode performed during `pluto apply`.
@@ -421,6 +450,16 @@ mod tests {
 
         assert!(Cli::try_parse_from(["pluto", "apply", "invalid-mode"]).is_err());
         assert!(Cli::try_parse_from(["pluto", "apply", "--action", "test"]).is_err());
+        assert!(Cli::try_parse_from(["pluto", "apply", "--fail-fast"]).is_err());
+        assert!(Cli::try_parse_from(["pluto", "apply", "--max-failures", "nope"]).is_err());
+        assert!(Cli::try_parse_from(["pluto", "apply", "--max-failures", "-1"]).is_err());
+
+        let unlimited = Cli::try_parse_from(["pluto", "apply", "--max-failures", "unlimited"])
+            .unwrap();
+        match unlimited.command {
+            Command::Apply(args) => assert_eq!(args.max_failures, Some(MaxFailures::Unlimited)),
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let cli = Cli::try_parse_from([
             "pluto",
@@ -437,7 +476,6 @@ mod tests {
             "--pause-between-waves",
             "--force",
             "--no-rollback",
-            "--fail-fast",
             "--build-local",
             "--build-on-target",
             "--show-trace",
@@ -454,11 +492,10 @@ mod tests {
                 assert_eq!(args.concurrency, Some(8));
                 assert_eq!(args.canary, Some(2));
                 assert_eq!(args.batch_size, Some(10));
-                assert_eq!(args.max_failures, Some(1));
+                assert_eq!(args.max_failures, Some(MaxFailures::Count(1)));
                 assert!(args.pause_between_waves);
                 assert!(args.force);
                 assert!(args.no_rollback);
-                assert!(args.fail_fast);
             }
             other => panic!("unexpected command: {other:?}"),
         }

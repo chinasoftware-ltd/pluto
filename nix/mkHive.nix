@@ -211,17 +211,39 @@ let
           ignoreCves = normalizeIgnoreMap "ignoreCves" (rawAudit.ignoreCves or null);
         };
 
+  rawRollout = rawMeta.rollout or { };
+  validatedRollout =
+    if !builtins.isAttrs rawRollout then
+      throw "pluto.lib.mkHive: meta.rollout must be an attribute set"
+    else
+      let
+        unknownKeys = builtins.filter
+          (k: !(builtins.elem k [ "concurrency" "canary" "maxFailures" ]))
+          (builtins.attrNames rawRollout);
+        concurrency = rawRollout.concurrency or 16;
+        canary = rawRollout.canary or 1;
+        maxFailures = rawRollout.maxFailures or 0;
+      in
+      if unknownKeys != [ ] then
+        throw "pluto.lib.mkHive: unknown meta.rollout attribute(s): ${builtins.concatStringsSep ", " unknownKeys} (expected concurrency, canary, maxFailures)"
+      else if !builtins.isInt concurrency || concurrency < 1 then
+        throw "pluto.lib.mkHive: meta.rollout.concurrency must be a positive integer"
+      else if !builtins.isInt canary || canary < 0 then
+        throw "pluto.lib.mkHive: meta.rollout.canary must be a non-negative integer"
+      else if maxFailures != null && (!builtins.isInt maxFailures || maxFailures < 0) then
+        throw "pluto.lib.mkHive: meta.rollout.maxFailures must be null or a non-negative integer"
+      else
+        {
+          inherit concurrency canary maxFailures;
+        };
+
   hiveMeta = builtins.seq _validateTopLevel {
     name = rawMeta.name or "default";
     builder = validatedBuilder;
     attic = validatedAttic;
     buildLocal = validatedBuildLocal;
     audit = validatedAudit;
-    rollout = {
-      concurrency = 16;
-      canaryMaxFailures = 0;
-      waveMaxFailures = 1;
-    } // (rawMeta.rollout or { });
+    rollout = validatedRollout;
   };
 
   sourceFlake =

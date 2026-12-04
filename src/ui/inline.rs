@@ -247,13 +247,13 @@ fn format_active_wave_line(state: &AppState, no_color: bool) -> Option<String> {
     let active_wave = state
         .waves
         .values()
-        .find(|w| matches!(w.status, WaveStatus::Active | WaveStatus::Paused))
+        .find(|w| matches!(w.status, WaveStatus::Active | WaveStatus::Paused | WaveStatus::Stopping))
         .or_else(|| state.waves.values().last())?;
 
     let total = state
         .hosts
         .values()
-        .filter(|h| h.wave == active_wave.wave)
+        .filter(|h| h.wave == active_wave.wave && h.phase != HostPhase::Skipped)
         .count();
     let finished = active_wave.ok + active_wave.failed + active_wave.rolled_back;
     let label = if active_wave.wave == 0 {
@@ -261,11 +261,13 @@ fn format_active_wave_line(state: &AppState, no_color: bool) -> Option<String> {
     } else {
         format!("Wave {}", active_wave.wave)
     };
-    let bar = progress_bar(finished, total, 12);
+    let bar = progress_bar(finished, total.max(finished), 12);
     let status = match active_wave.status {
         WaveStatus::Paused => colorize("paused", "33", no_color),
-        WaveStatus::CircuitBreakerTripped => colorize("circuit breaker tripped", "31", no_color),
-        _ => format!("{finished}/{total}"),
+        WaveStatus::Stopping => colorize("stopping", "33", no_color),
+        WaveStatus::Stopped => colorize("stopped", "31", no_color),
+        _ if total >= finished && total > 0 => format!("{finished}/{total}"),
+        _ => format!("{finished} done"),
     };
     Some(format!("  {label:<16} [{bar}] {status}"))
 }
@@ -772,5 +774,61 @@ mod tests {
         assert!(copying_lines
             .iter()
             .any(|l| l.contains("copying") && l.contains("copying 'nginx-1.30'")));
+    }
+
+    #[test]
+    fn renders_auto_canary_wave_and_stopping_status_accurately() {
+        let mut state = AppState::default();
+        state.apply(&stamp(PlutoEvent::RunStarted {
+            run_id: "r4".into(),
+            hive: "prod".into(),
+            git_rev: "abc".into(),
+            mode: DeployMode::Apply,
+        }));
+        for name in ["h1", "h2", "h3"] {
+            state.apply(&stamp(PlutoEvent::HostDiscovered {
+                host: name.into(),
+                wave: 1,
+                arch: "x86_64-linux".into(),
+                build_on_target: false,
+            }));
+        }
+        state.apply(&stamp(PlutoEvent::HostPhase {
+            host: "h3".into(),
+            phase: HostPhase::Skipped,
+            detail: Some("unchanged".into()),
+        }));
+        state.apply(&stamp(PlutoEvent::HostWaveAssigned {
+            host: "h1".into(),
+            wave: 0,
+        }));
+        state.apply(&stamp(PlutoEvent::WaveState {
+            wave: 0,
+            status: WaveStatus::Active,
+            ok: 1,
+            failed: 0,
+            rolled_back: 0,
+        }));
+
+        let w0_lines = build_inline_lines(&state, 0, Duration::from_secs(2), 100, 24, true);
+        assert!(w0_lines.iter().any(|l| l.contains("Wave 0 (canary)") && l.contains("1/1")));
+
+        state.apply(&stamp(PlutoEvent::WaveState {
+            wave: 0,
+            status: WaveStatus::Completed,
+            ok: 1,
+            failed: 0,
+            rolled_back: 0,
+        }));
+        state.apply(&stamp(PlutoEvent::WaveState {
+            wave: 1,
+            status: WaveStatus::Stopping,
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+        }));
+
+        let stopping_lines = build_inline_lines(&state, 1, Duration::from_secs(4), 100, 24, true);
+        assert!(stopping_lines.iter().any(|l| l.contains("Wave 1") && l.contains("stopping")));
     }
 }

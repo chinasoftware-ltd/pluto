@@ -40,7 +40,7 @@ fn is_already_rendered(err: &PlutoError) -> bool {
         err,
         PlutoError::HostFailures { .. }
             | PlutoError::EvalFailures { .. }
-            | PlutoError::CircuitBreakerTripped { .. }
+            | PlutoError::WaveStopped { .. }
             | PlutoError::Aborted
             | PlutoError::DriftDetected { .. }
             | PlutoError::AuditFindings { .. }

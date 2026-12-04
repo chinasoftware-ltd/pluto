@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
 use std::sync::Arc;
@@ -14,14 +14,15 @@ use crate::cli::{ApplyAction, ApplyArgs, OutputMode, TargetArgs};
 use crate::config::{HiveMeta, NodeMeta};
 use crate::error::{ActivateError, OpsError, PlutoError};
 use crate::events::{
-    ControlMsg, DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent,
+    ControlMsg, DeployMode, EventSender, HostPhase, LockInfo, LogStream, PlutoEvent, WaveStatus,
 };
 use crate::eval::{EvalOptions, EvaluatedHost};
 use crate::ops::{GitUpstreamStatus, OpsContext, check_git_upstream, resolve_git_rev};
 use crate::selector::HostSelector;
 use crate::ssh::{SshClient, SshExecOpts, SshMode, SshTarget};
 use crate::wave::{
-    self, HostWaveOutcome, WavePolicy, WaveRunOutcome, WaveRunnerConfig,
+    self, CanaryMode, HostWaveOutcome, StoppedWave, WaveGroup, WaveItemKey, WavePolicy,
+    WaveRunOutcome, WaveRunnerConfig,
 };
 
 /// Runs `pluto apply` with full-eval, build-all barrier, transfer, and magic rollback.
@@ -102,7 +103,7 @@ pub async fn run_apply(
         .unwrap_or(hive_meta.rollout.concurrency)
         .max(1);
 
-    let (plan_items, check_failures) = filter_unchanged_hosts(
+    let preflight = filter_unchanged_hosts(
         ctx,
         &hive_meta,
         &ssh,
@@ -112,25 +113,52 @@ pub async fn run_apply(
     )
     .await;
 
-    if check_failures > 0 {
+    if preflight.plan_items.is_empty() {
+        let exit_code = if preflight.unreachable.is_empty() { 0 } else { 1 };
+        ctx.events.emit(PlutoEvent::RunFinished {
+            exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        if preflight.unreachable.is_empty() {
+            return Ok(());
+        }
+        return Err(PlutoError::HostFailures {
+            count: preflight.unreachable.len(),
+        });
+    }
+
+    let policy = resolve_apply_policy(&hive_meta.rollout, args, &selected);
+    let wave_plan = build_apply_waves(
+        preflight.plan_items.clone(),
+        &preflight.unreachable,
+        &node_meta,
+        &policy,
+    );
+    for (host, wave) in &wave_plan.reassigned {
+        ctx.events.emit(PlutoEvent::HostWaveAssigned {
+            host: host.clone(),
+            wave: *wave,
+        });
+    }
+    let waves = wave_plan.waves;
+    let control_rx = ctx.take_control_rx();
+
+    if let Some((stopped_idx, stopped)) = precheck_stopped_wave(&waves, &policy, control_rx.is_some())
+    {
+        emit_precheck_stopped_waves(&ctx.events, &waves, stopped_idx, stopped.failed);
         ctx.events.emit(PlutoEvent::RunFinished {
             exit_code: 1,
             duration_ms: started.elapsed().as_millis() as u64,
         });
-        return Err(PlutoError::HostFailures {
-            count: check_failures,
+        return Err(PlutoError::WaveStopped {
+            wave: stopped.wave,
+            failed: stopped.failed,
+            rolled_back: 0,
+            max_failures: stopped.max_failures,
         });
     }
 
-    if plan_items.is_empty() {
-        ctx.events.emit(PlutoEvent::RunFinished {
-            exit_code: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-        });
-        return Ok(());
-    }
-
-    if let Err(err) = validate_rollback_windows(&plan_items, &node_meta, args) {
+    if let Err(err) = validate_rollback_windows(&preflight.plan_items, &node_meta, args) {
         ctx.events.emit(PlutoEvent::RunFinished {
             exit_code: err.exit_code(),
             duration_ms: started.elapsed().as_millis() as u64,
@@ -144,19 +172,26 @@ pub async fn run_apply(
         events: &ctx.events,
         run_id: ctx.run_id,
         concurrency,
-        fail_fast: args.fail_fast,
+        fail_fast: false,
         verbose: ctx.target.verbose > 0,
     };
-    let build_outcome = build::build_all(&build_ctx, &plan_items).await;
+    let build_outcome = build::build_all(&build_ctx, &preflight.plan_items).await;
 
     if !build_outcome.failed.is_empty() {
-        emit_failed_build_logs(&hive_meta, &ssh, &plan_items, &build_outcome.failed, &ctx.events).await;
+        emit_failed_build_logs(
+            &hive_meta,
+            &ssh,
+            &preflight.plan_items,
+            &build_outcome.failed,
+            &ctx.events,
+        )
+        .await;
         ctx.events.emit(PlutoEvent::RunFinished {
             exit_code: 1,
             duration_ms: started.elapsed().as_millis() as u64,
         });
         return Err(PlutoError::HostFailures {
-            count: build_outcome.failed.len(),
+            count: build_outcome.failed.len() + preflight.unreachable.len(),
         });
     }
 
@@ -171,7 +206,8 @@ pub async fn run_apply(
         hive_meta: &hive_meta,
         node_meta: &node_meta,
         ssh: &ssh,
-        plan_items: &plan_items,
+        waves,
+        policy,
         args,
         lock_info: &lock_info,
         run_id: ctx.run_id,
@@ -179,9 +215,165 @@ pub async fn run_apply(
         interactive_pause_tty: std::io::stdin().is_terminal()
             && ctx.target.effective_output() != OutputMode::Json,
     };
-    let control_rx = ctx.take_control_rx();
-    let outcome = execute_activations(&batch, control_rx, Arc::clone(&ctx.shutdown)).await;
-    finish_apply_outcome(outcome, &ctx.events, started)
+    let outcome = execute_activations(batch, control_rx, Arc::clone(&ctx.shutdown)).await;
+    finish_apply_outcome(outcome, preflight.unreachable.len(), &ctx.events, started)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrecheckFailure {
+    host: String,
+    wave: i32,
+}
+
+struct PreflightResult {
+    plan_items: Vec<BuildPlanItem>,
+    unreachable: Vec<PrecheckFailure>,
+}
+
+struct ApplyWavePlan {
+    waves: Vec<WaveGroup<BuildPlanItem>>,
+    reassigned: Vec<(String, i32)>,
+}
+
+enum PlanWaveEntry {
+    Deploy { item: Box<BuildPlanItem>, wave: i32 },
+    Unreachable { host: String, wave: i32 },
+}
+
+fn resolve_apply_policy(
+    rollout: &crate::config::RolloutConfig,
+    args: &ApplyArgs,
+    selected: &[(&str, &NodeMeta)],
+) -> WavePolicy {
+    let mut policy = WavePolicy::from_rollout(rollout, args);
+    // explicit canary hosts disable auto-canary even if they were skipped as unchanged
+    if selected.iter().any(|(_, meta)| meta.wave <= 0)
+        && matches!(policy.canary, CanaryMode::Auto(_))
+    {
+        policy.canary = CanaryMode::None;
+    }
+    policy
+}
+
+fn build_apply_waves(
+    plan_items: Vec<BuildPlanItem>,
+    unreachable: &[PrecheckFailure],
+    node_meta: &BTreeMap<String, NodeMeta>,
+    policy: &WavePolicy,
+) -> ApplyWavePlan {
+    let mut entries = Vec::with_capacity(plan_items.len() + unreachable.len());
+    for item in plan_items {
+        let wave = node_meta[&item.host].wave;
+        entries.push(PlanWaveEntry::Deploy {
+            item: Box::new(item),
+            wave,
+        });
+    }
+    for failed in unreachable {
+        entries.push(PlanWaveEntry::Unreachable {
+            host: failed.host.clone(),
+            wave: failed.wave,
+        });
+    }
+
+    let mut reassigned = Vec::new();
+    let waves = wave::partition_waves(entries, policy, |entry| match entry {
+        PlanWaveEntry::Deploy { item, wave } => WaveItemKey {
+            host: &item.host,
+            wave: *wave,
+            canary_eligible: true,
+        },
+        PlanWaveEntry::Unreachable { host, wave } => WaveItemKey {
+            host,
+            wave: *wave,
+            canary_eligible: false,
+        },
+    })
+    .into_iter()
+    .map(|group| {
+        let mut items = Vec::new();
+        let mut pre_failed = 0usize;
+        for entry in group.items {
+            match entry {
+                PlanWaveEntry::Deploy { item, wave } => {
+                    if group.wave != wave {
+                        reassigned.push((item.host.clone(), group.wave));
+                    }
+                    items.push(*item);
+                }
+                PlanWaveEntry::Unreachable { host, wave } => {
+                    if group.wave != wave {
+                        reassigned.push((host, group.wave));
+                    }
+                    pre_failed += 1;
+                }
+            }
+        }
+        WaveGroup {
+            wave: group.wave,
+            items,
+            pre_failed,
+        }
+    })
+    .collect();
+
+    ApplyWavePlan { waves, reassigned }
+}
+
+fn precheck_stopped_wave<T>(
+    waves: &[WaveGroup<T>],
+    policy: &WavePolicy,
+    has_control: bool,
+) -> Option<(usize, StoppedWave)> {
+    for (idx, group) in waves.iter().enumerate() {
+        let Some(limit) = policy.max_failures_for_wave(group.wave) else {
+            continue;
+        };
+        let stop_before_build = group.wave <= 0 || (idx == 0 && !has_control);
+        if group.pre_failed > limit && stop_before_build {
+            return Some((
+                idx,
+                StoppedWave {
+                    wave: group.wave,
+                    failed: group.pre_failed,
+                    rolled_back: 0,
+                    max_failures: limit,
+                },
+            ));
+        }
+    }
+    None
+}
+
+fn emit_precheck_stopped_waves<T>(
+    events: &EventSender,
+    waves: &[WaveGroup<T>],
+    stopped_idx: usize,
+    failed: usize,
+) {
+    for group in waves {
+        events.emit(PlutoEvent::WaveState {
+            wave: group.wave,
+            status: WaveStatus::Pending,
+            ok: 0,
+            failed: 0,
+            rolled_back: 0,
+        });
+    }
+    for (idx, group) in waves.iter().enumerate() {
+        let (status, wave_failed) = if idx == stopped_idx {
+            (WaveStatus::Stopped, failed)
+        } else {
+            (WaveStatus::Aborted, 0)
+        };
+        events.emit(PlutoEvent::WaveState {
+            wave: group.wave,
+            status,
+            ok: 0,
+            failed: wave_failed,
+            rolled_back: 0,
+        });
+    }
 }
 
 async fn filter_unchanged_hosts(
@@ -191,7 +383,7 @@ async fn filter_unchanged_hosts(
     selected: &[(&str, &NodeMeta)],
     jobs: &BTreeMap<String, EvaluatedHost>,
     args: &ApplyArgs,
-) -> (Vec<BuildPlanItem>, usize) {
+) -> PreflightResult {
     let concurrency = args
         .concurrency
         .unwrap_or(hive_meta.rollout.concurrency)
@@ -214,11 +406,15 @@ async fn filter_unchanged_hosts(
                 target: SshTarget::from_node(name, meta),
             });
         }
-        return (plan_items, 0);
+        return PreflightResult {
+            plan_items,
+            unreachable: Vec::new(),
+        };
     }
 
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut tasks = JoinSet::new();
+    let mut task_meta = HashMap::new();
     for (name, job) in jobs {
         ctx.events.emit(PlutoEvent::HostPhase {
             host: name.clone(),
@@ -229,48 +425,54 @@ async fn filter_unchanged_hosts(
         let target = SshTarget::from_node(name, meta);
         let ssh = Arc::clone(ssh);
         let sem = Arc::clone(&sem);
-        let name = name.clone();
+        let task_name = name.clone();
+        let wave = meta.wave;
         let out_path = job.out_path.clone();
 
-        tasks.spawn(async move {
+        let abort = tasks.spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore not closed");
             let systems = query_target_systems(&ssh, &target).await;
-            (name, out_path, systems)
+            (task_name, wave, out_path, systems)
         });
+        task_meta.insert(abort.id(), (name.clone(), wave));
     }
 
-    let mut failures = 0usize;
+    let mut unreachable = Vec::new();
     let mut to_deploy = Vec::new();
-    while let Some(res) = tasks.join_next().await {
+    while let Some(res) = tasks.join_next_with_id().await {
         match res {
-            Ok((name, desired, Ok(systems))) if systems.matches_desired(args.action, &desired) => {
+            Ok((_, (name, _, desired, Ok(systems)))) if systems.matches_desired(args.action, &desired) => {
                 ctx.events.emit(PlutoEvent::HostPhase {
                     host: name,
                     phase: HostPhase::Skipped,
                     detail: Some("unchanged".to_string()),
                 });
             }
-            Ok((name, _, Ok(_))) => to_deploy.push(name),
-            Ok((name, _, Err(err))) => {
+            Ok((_, (name, _, _, Ok(_)))) => to_deploy.push(name),
+            Ok((_, (name, wave, _, Err(err)))) => {
                 ctx.events.emit(PlutoEvent::HostPhase {
-                    host: name,
+                    host: name.clone(),
                     phase: HostPhase::Failed,
                     detail: Some(err),
                 });
-                failures += 1;
+                unreachable.push(PrecheckFailure { host: name, wave });
             }
             Err(err) => {
+                let (host, wave) = task_meta
+                    .remove(&err.id())
+                    .unwrap_or_else(|| ("unknown".to_string(), 1));
                 ctx.events.emit(PlutoEvent::HostPhase {
-                    host: "unknown".to_string(),
+                    host: host.clone(),
                     phase: HostPhase::Failed,
                     detail: Some(err.to_string()),
                 });
-                failures += 1;
+                unreachable.push(PrecheckFailure { host, wave });
             }
         }
     }
 
     to_deploy.sort();
+    unreachable.sort_by(|a, b| a.wave.cmp(&b.wave).then_with(|| a.host.cmp(&b.host)));
     for name in to_deploy {
         let job = &jobs[&name];
         let meta = node_lookup[name.as_str()];
@@ -284,7 +486,10 @@ async fn filter_unchanged_hosts(
         });
     }
 
-    (plan_items, failures)
+    PreflightResult {
+        plan_items,
+        unreachable,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -381,7 +586,8 @@ struct ActivationBatch<'a> {
     hive_meta: &'a HiveMeta,
     node_meta: &'a BTreeMap<String, NodeMeta>,
     ssh: &'a Arc<SshClient>,
-    plan_items: &'a [BuildPlanItem],
+    waves: Vec<WaveGroup<BuildPlanItem>>,
+    policy: WavePolicy,
     args: &'a ApplyArgs,
     lock_info: &'a LockInfo,
     run_id: &'a str,
@@ -495,19 +701,10 @@ fn emit_aborted_host(events: &EventSender, host: &str) -> HostWaveOutcome {
 }
 
 async fn execute_activations(
-    batch: &ActivationBatch<'_>,
+    batch: ActivationBatch<'_>,
     control_rx: Option<tokio::sync::mpsc::Receiver<ControlMsg>>,
     shutdown: Arc<tokio::sync::Notify>,
 ) -> WaveRunOutcome {
-    let policy = WavePolicy::from_rollout(&batch.hive_meta.rollout, batch.args);
-    let node_meta = batch.node_meta;
-    let waves = wave::partition_waves(
-        batch.plan_items.to_vec(),
-        &policy,
-        |item| item.host.as_str(),
-        |item| node_meta[&item.host].wave,
-    );
-
     let sig_handle = if control_rx.is_none() {
         Some(spawn_sigint_handler(Arc::clone(&shutdown)))
     } else {
@@ -526,9 +723,9 @@ async fn execute_activations(
     });
 
     let outcome = wave::run_waves(
-        waves,
+        batch.waves,
         WaveRunnerConfig {
-            policy,
+            policy: batch.policy,
             events: batch.events.clone(),
             control_rx,
             shutdown,
@@ -580,6 +777,7 @@ fn validate_rollback_windows(
 
 fn finish_apply_outcome(
     outcome: WaveRunOutcome,
+    precheck_failures: usize,
     events: &EventSender,
     started: Instant,
 ) -> Result<(), PlutoError> {
@@ -601,7 +799,7 @@ fn finish_apply_outcome(
     if let Some(err) = outcome.lock_err
         && outcome.failed == 1
         && outcome.rolled_back == 0
-        && outcome.circuit_breaker_tripped.is_none()
+        && precheck_failures == 0
     {
         events.emit(PlutoEvent::RunFinished {
             exit_code: 3,
@@ -610,15 +808,16 @@ fn finish_apply_outcome(
         return Err(err.into());
     }
 
-    if let Some((wave, failures, rolled_back)) = outcome.circuit_breaker_tripped {
+    if let Some(stopped) = outcome.stopped_wave {
         events.emit(PlutoEvent::RunFinished {
             exit_code: 1,
             duration_ms,
         });
-        return Err(PlutoError::CircuitBreakerTripped {
-            wave,
-            failures,
-            rolled_back,
+        return Err(PlutoError::WaveStopped {
+            wave: stopped.wave,
+            failed: stopped.failed,
+            rolled_back: stopped.rolled_back,
+            max_failures: stopped.max_failures,
         });
     }
 
@@ -788,17 +987,15 @@ mod tests {
         use tokio::sync::Notify;
 
         use crate::events::EventBus;
-        use crate::wave::WaveGroup;
+        use crate::wave::{CanaryMode, WaveGroup};
 
         let (tx, mut rx) = EventBus::channel();
         let policy = WavePolicy {
             concurrency: 2,
-            canary: None,
+            canary: CanaryMode::None,
             batch_size: None,
-            canary_max_failures: 0,
-            wave_max_failures: 0,
+            max_failures: Some(0),
             pause_between_waves: false,
-            fail_fast: true,
         };
 
         let transfer_started = Arc::new(Notify::new());
@@ -811,6 +1008,7 @@ mod tests {
             vec![WaveGroup {
                 wave: 1,
                 items: vec!["h1", "h2"],
+                pre_failed: 0,
             }],
             WaveRunnerConfig {
                 policy,
@@ -960,12 +1158,324 @@ mod tests {
             pause_between_waves: false,
             force: false,
             no_rollback: false,
-            fail_fast: false,
         };
 
         assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Switch)).is_err());
         assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Test)).is_err());
         assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::Boot)).is_ok());
         assert!(validate_rollback_windows(&plan_items, &node_meta, &make_args(ApplyAction::DryRun)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn build_apply_waves_prefers_reachable_auto_canary_and_stops_explicit_canary() {
+        use crate::config::{MagicRollbackConfig, NodeAuditConfig, RolloutConfig};
+        use crate::events::EventBus;
+
+        let make_node = |wave| NodeMeta {
+            enable: true,
+            host: "127.0.0.1".to_string(),
+            user: None,
+            port: None,
+            proxy_jump: None,
+            ssh_opts: Vec::new(),
+            tags: Vec::new(),
+            wave,
+            build_local: None,
+            build_on_target: false,
+            system: "x86_64-linux".to_string(),
+            attic: None,
+            magic_rollback: MagicRollbackConfig {
+                enable: true,
+                confirm_timeout_secs: 60,
+                soak_secs: 10,
+            },
+            watch_units: Vec::new(),
+            checks: BTreeMap::new(),
+            audit: NodeAuditConfig::default(),
+        };
+        let make_item = |host: &str| BuildPlanItem {
+            host: host.to_string(),
+            drv_path: format!("/nix/store/{host}.drv"),
+            out_path: format!("/nix/store/{host}"),
+            system: "x86_64-linux".to_string(),
+            mode: BuildMode::LocalDirect,
+            target: SshTarget {
+                name: host.to_string(),
+                host: "127.0.0.1".to_string(),
+                user: None,
+                port: None,
+                proxy_jump: None,
+                ssh_opts: Vec::new(),
+            },
+        };
+
+        let mut node_meta = BTreeMap::new();
+        node_meta.insert("alpha".to_string(), make_node(1));
+        node_meta.insert("beta".to_string(), make_node(1));
+        node_meta.insert("gamma".to_string(), make_node(1));
+
+        let ffa_policy = WavePolicy {
+            concurrency: 8,
+            canary: CanaryMode::Auto(1),
+            batch_size: None,
+            max_failures: None,
+            pause_between_waves: false,
+        };
+        let plan = build_apply_waves(
+            vec![make_item("beta"), make_item("gamma")],
+            &[PrecheckFailure {
+                host: "alpha".to_string(),
+                wave: 1,
+            }],
+            &node_meta,
+            &ffa_policy,
+        );
+        assert_eq!(plan.reassigned, vec![("beta".to_string(), 0)]);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(plan.waves[0].wave, 0);
+        assert_eq!(plan.waves[0].pre_failed, 0);
+        assert_eq!(plan.waves[0].items.len(), 1);
+        assert_eq!(plan.waves[0].items[0].host, "beta");
+        assert_eq!(plan.waves[1].wave, 1);
+        assert_eq!(plan.waves[1].pre_failed, 1);
+        assert_eq!(plan.waves[1].items[0].host, "gamma");
+        assert!(precheck_stopped_wave(&plan.waves, &ffa_policy, false).is_none());
+
+        let unchanged_canary = make_node(0);
+        let w1_a = make_node(1);
+        let w1_b = make_node(1);
+        let selected = vec![("c0", &unchanged_canary), ("b1", &w1_a), ("b2", &w1_b)];
+        let default_args = ApplyArgs {
+            action: ApplyAction::Switch,
+            concurrency: None,
+            canary: None,
+            batch_size: None,
+            max_failures: None,
+            pause_between_waves: false,
+            force: false,
+            no_rollback: false,
+        };
+        let resolved = resolve_apply_policy(
+            &RolloutConfig {
+                concurrency: 16,
+                canary: 1,
+                max_failures: None,
+            },
+            &default_args,
+            &selected,
+        );
+        assert_eq!(resolved.canary, CanaryMode::None);
+
+        node_meta.insert("early".to_string(), make_node(-1));
+        node_meta.insert("alpha".to_string(), make_node(0));
+        let explicit_plan = build_apply_waves(
+            vec![make_item("early"), make_item("beta")],
+            &[PrecheckFailure {
+                host: "alpha".to_string(),
+                wave: 0,
+            }],
+            &node_meta,
+            &ffa_policy,
+        );
+        assert_eq!(
+            precheck_stopped_wave(&explicit_plan.waves, &ffa_policy, true),
+            Some((
+                1,
+                StoppedWave {
+                    wave: 0,
+                    failed: 1,
+                    rolled_back: 0,
+                    max_failures: 0,
+                }
+            ))
+        );
+
+        let (tx, mut rx) = EventBus::channel();
+        emit_precheck_stopped_waves(&tx, &explicit_plan.waves, 1, 1);
+        drop(tx);
+        let mut states = Vec::new();
+        while let Some(env) = rx.recv().await {
+            if let PlutoEvent::WaveState {
+                wave,
+                status,
+                failed,
+                ..
+            } = env.event
+                && status != WaveStatus::Pending
+            {
+                states.push((wave, status, failed));
+            }
+        }
+        assert_eq!(
+            states,
+            vec![
+                (-1, WaveStatus::Aborted, 0),
+                (0, WaveStatus::Stopped, 1),
+                (1, WaveStatus::Aborted, 0),
+            ]
+        );
+
+        let strict_w1 = WavePolicy {
+            concurrency: 8,
+            canary: CanaryMode::None,
+            batch_size: None,
+            max_failures: Some(0),
+            pause_between_waves: false,
+        };
+        let w1_waves = vec![WaveGroup {
+            wave: 1,
+            items: vec![make_item("beta")],
+            pre_failed: 1,
+        }];
+        assert_eq!(
+            precheck_stopped_wave(&w1_waves, &strict_w1, false),
+            Some((
+                0,
+                StoppedWave {
+                    wave: 1,
+                    failed: 1,
+                    rolled_back: 0,
+                    max_failures: 0,
+                }
+            ))
+        );
+        assert!(precheck_stopped_wave(&w1_waves, &strict_w1, true).is_none());
+
+        node_meta.insert("staging".to_string(), make_node(1));
+        node_meta.insert("prod-a".to_string(), make_node(2));
+        node_meta.insert("prod-b".to_string(), make_node(2));
+        let strict_auto = WavePolicy {
+            concurrency: 8,
+            canary: CanaryMode::Auto(1),
+            batch_size: None,
+            max_failures: Some(0),
+            pause_between_waves: false,
+        };
+        let blocked_plan = build_apply_waves(
+            vec![make_item("prod-a"), make_item("prod-b")],
+            &[PrecheckFailure {
+                host: "staging".to_string(),
+                wave: 1,
+            }],
+            &node_meta,
+            &strict_auto,
+        );
+        assert!(blocked_plan.reassigned.is_empty());
+        assert_eq!(blocked_plan.waves[0].wave, 1);
+        assert_eq!(
+            precheck_stopped_wave(&blocked_plan.waves, &strict_auto, false),
+            Some((
+                0,
+                StoppedWave {
+                    wave: 1,
+                    failed: 1,
+                    rolled_back: 0,
+                    max_failures: 0,
+                }
+            ))
+        );
+
+        let mut strict_batch = strict_auto;
+        strict_batch.batch_size = Some(2);
+        let batch_blocked_plan = build_apply_waves(
+            vec![make_item("beta"), make_item("gamma")],
+            &[PrecheckFailure {
+                host: "alpha".to_string(),
+                wave: 1,
+            }],
+            &node_meta,
+            &strict_batch,
+        );
+        assert_eq!(batch_blocked_plan.waves[0].wave, 1);
+        assert_eq!(batch_blocked_plan.reassigned, vec![("gamma".to_string(), 2)]);
+        assert_eq!(
+            precheck_stopped_wave(&batch_blocked_plan.waves, &strict_batch, false),
+            Some((
+                0,
+                StoppedWave {
+                    wave: 1,
+                    failed: 1,
+                    rolled_back: 0,
+                    max_failures: 0,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn finish_apply_outcome_preserves_lock_held_exit_code_when_wave_stops() {
+        use crate::events::EventBus;
+
+        let (tx, _rx) = EventBus::channel();
+        let lock_only = WaveRunOutcome {
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+            aborted_hosts: 2,
+            lock_err: Some(ActivateError::LockHeld {
+                host: "h1".into(),
+                holder: "alice".into(),
+            }),
+            stopped_wave: Some(StoppedWave {
+                wave: 0,
+                failed: 1,
+                rolled_back: 0,
+                max_failures: 0,
+            }),
+            aborted: false,
+            interrupted: false,
+        };
+        let err = finish_apply_outcome(lock_only, 0, &tx, Instant::now()).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        assert!(matches!(
+            err,
+            PlutoError::Activate {
+                source: ActivateError::LockHeld { .. }
+            }
+        ));
+
+        let lock_plus_precheck = WaveRunOutcome {
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+            aborted_hosts: 2,
+            lock_err: Some(ActivateError::LockHeld {
+                host: "h1".into(),
+                holder: "alice".into(),
+            }),
+            stopped_wave: Some(StoppedWave {
+                wave: 0,
+                failed: 1,
+                rolled_back: 0,
+                max_failures: 0,
+            }),
+            aborted: false,
+            interrupted: false,
+        };
+        let err_pre = finish_apply_outcome(lock_plus_precheck, 1, &tx, Instant::now()).unwrap_err();
+        assert_eq!(err_pre.exit_code(), 1);
+        assert!(matches!(err_pre, PlutoError::WaveStopped { wave: 0, .. }));
+
+        let multi_fail = WaveRunOutcome {
+            ok: 0,
+            failed: 2,
+            rolled_back: 0,
+            aborted_hosts: 1,
+            lock_err: Some(ActivateError::LockHeld {
+                host: "h1".into(),
+                holder: "alice".into(),
+            }),
+            stopped_wave: Some(StoppedWave {
+                wave: 1,
+                failed: 2,
+                rolled_back: 0,
+                max_failures: 0,
+            }),
+            aborted: false,
+            interrupted: false,
+        };
+        let err2 = finish_apply_outcome(multi_fail, 0, &tx, Instant::now()).unwrap_err();
+        assert_eq!(err2.exit_code(), 1);
+        assert!(matches!(err2, PlutoError::WaveStopped { wave: 1, .. }));
     }
 }

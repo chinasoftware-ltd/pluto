@@ -12,8 +12,8 @@
     };
     rollout = {
       concurrency = 8;
-      canaryMaxFailures = 0;
-      waveMaxFailures = 1;
+      canary = 1;
+      maxFailures = 1;
     };
   };
 

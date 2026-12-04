@@ -166,6 +166,7 @@ pub fn render_host_grid(
         0
     };
 
+    let can_continue = state.exit_code.is_none() && !params.is_replay;
     let now = Utc::now();
     for (row_offset, row) in rows.iter().skip(scroll).take(visible_h).enumerate() {
         let y = inner.y + row_offset as u16;
@@ -176,6 +177,7 @@ pub fn render_host_grid(
                     Rect::new(inner.x, y, inner.width, 1),
                     *wave,
                     state,
+                    can_continue,
                     params.theme,
                 );
             }
@@ -225,6 +227,7 @@ pub struct HostGridParams<'a> {
     pub density: GridDensity,
     pub filter: &'a str,
     pub tick: u64,
+    pub is_replay: bool,
     pub theme: &'a Theme,
 }
 
@@ -268,6 +271,7 @@ fn render_wave_header_row(
     area: Rect,
     wave: i32,
     state: &AppState,
+    can_continue: bool,
     theme: &Theme,
 ) {
     let total = state.hosts.values().filter(|h| h.wave == wave).count();
@@ -289,7 +293,12 @@ fn render_wave_header_row(
         format!("Wave {wave}")
     };
     let bar = render_progress_bar(done + bad, total, 10);
-    let (status_text, status_style) = wave_status_badge(wave_view, done, total, bad, theme);
+    let counts = if bad > 0 {
+        format!("{}/{total} ok:{done} err:{bad}", done + bad)
+    } else {
+        format!("{done}/{total} ok")
+    };
+    let (status_text, status_style) = wave_status_badge(wave_view, &counts, can_continue, theme);
 
     let line = Line::from(vec![
         Span::styled(format!("{label:<16} "), theme.header),
@@ -301,27 +310,25 @@ fn render_wave_header_row(
 
 fn wave_status_badge(
     wave: Option<&WaveView>,
-    done: usize,
-    total: usize,
-    bad: usize,
+    counts: &str,
+    can_continue: bool,
     theme: &Theme,
 ) -> (String, Style) {
-    let counts = if bad > 0 {
-        format!("{}/{total} ok:{done} err:{bad}", done + bad)
-    } else {
-        format!("{done}/{total} ok")
-    };
     let Some(w) = wave else {
-        return (counts, theme.muted);
+        return (counts.to_string(), theme.muted);
     };
     match w.status {
         WaveStatus::Pending => (format!("{counts} pending"), theme.muted),
         WaveStatus::Active => (format!("{counts} active"), theme.info),
-        WaveStatus::Paused => (format!("{counts} Paused (p/Enter to continue)"), theme.warn),
-        WaveStatus::CircuitBreakerTripped => (
-            format!("{counts} Circuit breaker tripped (w to override)"),
-            theme.err,
-        ),
+        WaveStatus::Paused if can_continue => {
+            (format!("{counts} Paused (w to advance)"), theme.warn)
+        }
+        WaveStatus::Paused => (format!("{counts} paused"), theme.warn),
+        WaveStatus::Stopping => (format!("{counts} Stopping (draining)"), theme.warn),
+        WaveStatus::Stopped if can_continue => {
+            (format!("{counts} Wave stopped (w to continue)"), theme.err)
+        }
+        WaveStatus::Stopped => (format!("{counts} wave stopped"), theme.err),
         WaveStatus::Completed => (format!("{counts} completed"), theme.ok),
         WaveStatus::Aborted => (format!("{counts} aborted"), theme.err),
     }
@@ -654,5 +661,37 @@ mod tests {
             });
             assert_eq!(host_reboot_flag(&state.hosts[host]), expected, "host {host}");
         }
+    }
+
+    #[test]
+    fn wave_status_badge_hides_continue_hints_when_finished_or_replaying() {
+        let theme = Theme::new(true);
+        let stopping = WaveView {
+            wave: 1,
+            status: WaveStatus::Stopping,
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+        };
+        assert_eq!(
+            wave_status_badge(Some(&stopping), "1/3 ok:0 err:1", true, &theme).0,
+            "1/3 ok:0 err:1 Stopping (draining)"
+        );
+
+        let stopped = WaveView {
+            wave: 0,
+            status: WaveStatus::Stopped,
+            ok: 0,
+            failed: 1,
+            rolled_back: 0,
+        };
+        assert_eq!(
+            wave_status_badge(Some(&stopped), "1/1 ok:0 err:1", true, &theme).0,
+            "1/1 ok:0 err:1 Wave stopped (w to continue)"
+        );
+        assert_eq!(
+            wave_status_badge(Some(&stopped), "1/1 ok:0 err:1", false, &theme).0,
+            "1/1 ok:0 err:1 wave stopped"
+        );
     }
 }

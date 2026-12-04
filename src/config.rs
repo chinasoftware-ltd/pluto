@@ -386,13 +386,23 @@ pub struct AtticConfig {
     pub public_key: Option<String>,
 }
 
-/// Default wave concurrency and failure thresholds for the hive.
+/// Default wave concurrency, canary count, and failure limit for the hive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RolloutConfig {
     pub concurrency: usize,
-    pub canary_max_failures: usize,
-    pub wave_max_failures: usize,
+    #[serde(default = "default_canary")]
+    pub canary: usize,
+    #[serde(default = "default_max_failures")]
+    pub max_failures: Option<usize>,
+}
+
+fn default_canary() -> usize {
+    1
+}
+
+fn default_max_failures() -> Option<usize> {
+    Some(0)
 }
 
 /// Per-host deployment metadata evaluated from `.#deployHive.nodeMeta`.
@@ -579,10 +589,12 @@ office = "/opt/hives/office-local"
                 "name": "single",
                 "builder": "ssh://builder.vpn.internal",
                 "attic": null,
-                "rollout": { "concurrency": 16, "canaryMaxFailures": 0, "waveMaxFailures": 1 }
+                "rollout": { "concurrency": 16, "canary": 1, "maxFailures": 0 }
             }"#,
         )
         .unwrap();
+        assert_eq!(single.rollout.canary, 1);
+        assert_eq!(single.rollout.max_failures, Some(0));
         assert_eq!(
             single
                 .builder
@@ -604,10 +616,11 @@ office = "/opt/hives/office-local"
                     "cache": "fleet",
                     "publicKey": "fleet:123"
                 },
-                "rollout": { "concurrency": 8, "canaryMaxFailures": 0, "waveMaxFailures": 2 }
+                "rollout": { "concurrency": 8, "canary": 1, "maxFailures": null }
             }"#,
         )
         .unwrap();
+        assert_eq!(per_sys.rollout.max_failures, None);
         let builder = per_sys.builder.as_ref().unwrap();
         assert_eq!(
             builder.for_system("x86_64-linux").map(BuilderSpec::uri),
@@ -627,10 +640,12 @@ office = "/opt/hives/office-local"
                     "sshOpts": ["-o", "StrictHostKeyChecking=accept-new"]
                 },
                 "attic": null,
-                "rollout": { "concurrency": 4, "canaryMaxFailures": 0, "waveMaxFailures": 1 }
+                "rollout": { "concurrency": 4, "canary": 0, "maxFailures": 2 }
             }"#,
         )
         .unwrap();
+        assert_eq!(detailed.rollout.canary, 0);
+        assert_eq!(detailed.rollout.max_failures, Some(2));
         let spec = detailed
             .builder
             .as_ref()
@@ -650,10 +665,12 @@ office = "/opt/hives/office-local"
                     }
                 },
                 "attic": null,
-                "rollout": { "concurrency": 4, "canaryMaxFailures": 0, "waveMaxFailures": 1 }
+                "rollout": { "concurrency": 4 }
             }"#,
         )
         .unwrap();
+        assert_eq!(detailed_by_sys.rollout.canary, 1);
+        assert_eq!(detailed_by_sys.rollout.max_failures, Some(0));
         let sys_spec = detailed_by_sys
             .builder
             .as_ref()

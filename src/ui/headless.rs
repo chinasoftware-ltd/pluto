@@ -642,11 +642,11 @@ fn append_summary_errors(out: &mut String, state: &AppState, no_color: bool) {
     }
 
     for wave in state.waves.values() {
-        if wave.status == WaveStatus::CircuitBreakerTripped {
+        if wave.status == WaveStatus::Stopped {
             entries.push((
                 format!("Wave {}", wave.wave),
                 format!(
-                    "circuit breaker tripped ({} failed, {} rolled back)",
+                    "wave stopped ({} failed, {} rolled back)",
                     wave.failed, wave.rolled_back
                 ),
             ));

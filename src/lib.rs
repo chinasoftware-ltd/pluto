@@ -24,5 +24,5 @@ pub mod selector;
 pub mod ssh;
 /// Frontend output consumers and renderers.
 pub mod ui;
-/// Sequential rollout wave scheduler, circuit breaker, and pause control.
+/// Sequential rollout wave scheduler, failure limits, and pause control.
 pub mod wave;

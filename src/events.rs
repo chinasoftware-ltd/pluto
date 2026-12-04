@@ -82,7 +82,9 @@ pub enum WaveStatus {
     Pending,
     Active,
     Paused,
-    CircuitBreakerTripped,
+    Stopping,
+    #[serde(alias = "circuit_breaker_tripped")]
+    Stopped,
     Completed,
     Aborted,
 }
@@ -126,6 +128,10 @@ pub enum PlutoEvent {
         wave: i32,
         arch: String,
         build_on_target: bool,
+    },
+    HostWaveAssigned {
+        host: String,
+        wave: i32,
     },
     HostPhase {
         host: String,
@@ -189,7 +195,7 @@ pub enum ControlMsg {
     PauseWaves,
     ResumeWaves,
     AdvancePausedWave,
-    OverrideCircuitBreaker { wave: i32 },
+    ContinueWave { wave: i32 },
     AbortRemaining,
 }
 
@@ -553,6 +559,30 @@ impl AppState {
                     rolled_back: 0,
                 });
             }
+            PlutoEvent::HostWaveAssigned { host, wave } => {
+                let old_wave = self.hosts.get(host).map(|h| h.wave);
+                let entry = self.ensure_host(host, ts);
+                entry.wave = *wave;
+                self.waves.entry(*wave).or_insert(WaveView {
+                    wave: *wave,
+                    status: WaveStatus::Pending,
+                    ok: 0,
+                    failed: 0,
+                    rolled_back: 0,
+                });
+                if let Some(prev) = old_wave
+                    && prev != *wave
+                    && !self.hosts.values().any(|h| h.wave == prev)
+                    && self.waves.get(&prev).is_some_and(|w| {
+                        w.status == WaveStatus::Pending
+                            && w.ok == 0
+                            && w.failed == 0
+                            && w.rolled_back == 0
+                    })
+                {
+                    self.waves.remove(&prev);
+                }
+            }
             PlutoEvent::HostPhase {
                 host,
                 phase,
@@ -652,8 +682,8 @@ impl AppState {
                     },
                 );
                 let severity = match status {
-                    WaveStatus::CircuitBreakerTripped | WaveStatus::Aborted => EventSeverity::Error,
-                    WaveStatus::Paused => EventSeverity::Warn,
+                    WaveStatus::Stopped | WaveStatus::Aborted => EventSeverity::Error,
+                    WaveStatus::Paused | WaveStatus::Stopping => EventSeverity::Warn,
                     _ => EventSeverity::Info,
                 };
                 self.push_event(
@@ -869,5 +899,52 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], ev1);
         assert_eq!(lines[1], ev2);
+    }
+
+    #[test]
+    fn deserializes_legacy_circuit_breaker_wave_status_for_replay() {
+        let raw = r#"{"ts":"2026-12-02T12:00:00Z","type":"wave_state","wave":1,"status":"circuit_breaker_tripped","ok":0,"failed":1,"rolled_back":0}"#;
+        let env: EventEnvelope = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            env.event,
+            PlutoEvent::WaveState {
+                wave: 1,
+                status: WaveStatus::Stopped,
+                ok: 0,
+                failed: 1,
+                rolled_back: 0,
+            }
+        ));
+
+        let stopped_json = serde_json::to_string(&WaveStatus::Stopped).unwrap();
+        assert_eq!(stopped_json, r#""stopped""#);
+        let stopping_json = serde_json::to_string(&WaveStatus::Stopping).unwrap();
+        assert_eq!(stopping_json, r#""stopping""#);
+    }
+
+    #[test]
+    fn host_wave_assigned_moves_host_without_resetting_state_and_prunes_empty_wave() {
+        let mut state = AppState::default();
+        state.apply(&stamp(PlutoEvent::HostDiscovered {
+            host: "a".into(),
+            wave: 1,
+            arch: "x86_64-linux".into(),
+            build_on_target: false,
+        }));
+        state.apply(&stamp(PlutoEvent::HostPhase {
+            host: "a".into(),
+            phase: HostPhase::Built,
+            detail: Some("ready".into()),
+        }));
+        state.apply(&stamp(PlutoEvent::HostWaveAssigned {
+            host: "a".into(),
+            wave: 0,
+        }));
+
+        assert_eq!(state.hosts["a"].wave, 0);
+        assert_eq!(state.hosts["a"].phase, HostPhase::Built);
+        assert_eq!(state.hosts["a"].detail.as_deref(), Some("ready"));
+        assert!(state.waves.contains_key(&0));
+        assert!(!state.waves.contains_key(&1));
     }
 }

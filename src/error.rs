@@ -46,12 +46,13 @@ pub enum PlutoError {
     AuditFindings { count: usize },
 
     #[snafu(display(
-        "circuit breaker tripped on wave {wave} ({failures} failed, {rolled_back} rolled back)"
+        "wave {wave} stopped: {failed} failed, {rolled_back} rolled back (max failures: {max_failures})"
     ))]
-    CircuitBreakerTripped {
+    WaveStopped {
         wave: i32,
-        failures: usize,
+        failed: usize,
         rolled_back: usize,
+        max_failures: usize,
     },
 
     #[snafu(display("deployment aborted by operator"))]
@@ -82,7 +83,7 @@ impl PlutoError {
             Self::Event { source } => source.exit_code(),
             Self::Ssh { .. }
             | Self::HostFailures { .. }
-            | Self::CircuitBreakerTripped { .. }
+            | Self::WaveStopped { .. }
             | Self::Aborted => 1,
             Self::Interrupted => 130,
         }
@@ -526,10 +527,11 @@ mod tests {
     fn maps_errors_to_documented_exit_codes() {
         assert_eq!(PlutoError::HostFailures { count: 2 }.exit_code(), 1);
         assert_eq!(
-            PlutoError::CircuitBreakerTripped {
+            PlutoError::WaveStopped {
                 wave: 0,
-                failures: 1,
+                failed: 1,
                 rolled_back: 1,
+                max_failures: 0,
             }
             .exit_code(),
             1

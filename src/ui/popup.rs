@@ -22,7 +22,7 @@ pub enum ActivePopup {
     },
     WaveControl {
         selected_idx: usize,
-        confirm_override: Option<i32>,
+        confirm_continue: Option<i32>,
     },
     AbortConfirm,
     Help,
@@ -66,11 +66,11 @@ pub fn render_popup(
         }
         ActivePopup::WaveControl {
             selected_idx,
-            confirm_override,
+            confirm_continue,
         } => {
             let box_area = centered_rect(area, 68, 60);
             frame.render_widget(Clear, box_area);
-            render_wave_control(frame, box_area, state, *selected_idx, *confirm_override, theme);
+            render_wave_control(frame, box_area, state, *selected_idx, *confirm_continue, theme);
         }
         ActivePopup::AbortConfirm => {
             let box_area = fixed_centered_rect(area, 56, 7);
@@ -396,14 +396,14 @@ fn render_wave_control(
     area: Rect,
     state: &AppState,
     selected_idx: usize,
-    confirm_override: Option<i32>,
+    confirm_continue: Option<i32>,
     theme: &Theme,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme.border_active)
-        .title(" Wave & circuit breaker control ");
+        .title(" Wave control ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -431,8 +431,8 @@ fn render_wave_control(
                 let status_style = match w.status {
                     WaveStatus::Completed => theme.ok,
                     WaveStatus::Active => theme.info,
-                    WaveStatus::Paused => theme.warn,
-                    WaveStatus::CircuitBreakerTripped | WaveStatus::Aborted => theme.err,
+                    WaveStatus::Paused | WaveStatus::Stopping => theme.warn,
+                    WaveStatus::Stopped | WaveStatus::Aborted => theme.err,
                     WaveStatus::Pending => theme.muted,
                 };
                 let mut row = Row::new([
@@ -463,14 +463,19 @@ fn render_wave_control(
         frame.render_widget(table, sections[0]);
     }
 
-    let hint = if let Some(wave) = confirm_override {
+    let hint = if let Some(wave) = confirm_continue {
+        let suffix = if wave > 0 && !state.waves.keys().any(|w| *w <= 0) {
+            " (no canary)"
+        } else {
+            ""
+        };
         Line::from(Span::styled(
-            format!("Override circuit breaker on Wave {wave}? [y/N]"),
+            format!("Continue wave {wave} despite failures{suffix}? [y/N]"),
             theme.warn.add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(Span::styled(
-            "[j/k] Select  [p] Pause/Resume  [Enter] Advance wave  [o] Override breaker  [a] Abort  [Esc] Close",
+            "[j/k] Select  [p] Pause/Resume  [Enter] Advance wave  [c] Continue stopped wave  [a] Abort  [Esc] Close",
             theme.muted,
         ))
     };
@@ -522,7 +527,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         Line::from("  e        Cycle event stream filter (Important -> Warn/Err -> Verbose)"),
         Line::from("  z        Cycle grid density (Auto -> Standard -> Compact)"),
         Line::from("  p        Pause or resume waves"),
-        Line::from("  w        Open wave & circuit breaker control modal"),
+        Line::from("  w        Open wave control modal"),
         Line::from("  a        Abort remaining waves (confirmation prompt)"),
         Line::from("  ?        Toggle this help dialog"),
         Line::from(""),
