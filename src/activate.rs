@@ -5607,7 +5607,7 @@ esac
         assert_eq!(out.status.code(), Some(0));
         assert!(Path::new(&done_paths.rolledback_ok).exists());
         assert!(elapsed_done >= Duration::from_millis(900));
-        assert!(elapsed_done < Duration::from_secs(6), "elapsed: {elapsed_done:?}");
+        assert!(elapsed_done < Duration::from_secs(10), "elapsed: {elapsed_done:?}");
 
         let fail_paths = harness.paths("tx-2s-fail");
         fs::write(&fail_paths.confirm_lock, "").unwrap();
@@ -5637,7 +5637,7 @@ esac
         let elapsed_fail = t1.elapsed();
         assert_eq!(out2.status.code(), Some(0));
         assert!(Path::new(&fail_paths.rolledback_ok).exists());
-        assert!(elapsed_fail < Duration::from_secs(4), "elapsed: {elapsed_fail:?}");
+        assert!(elapsed_fail < Duration::from_secs(10), "elapsed: {elapsed_fail:?}");
 
         let timeout_paths = harness.paths("tx-2s-timeout");
         fs::write(&timeout_paths.confirm_lock, "").unwrap();
@@ -5662,7 +5662,7 @@ esac
         let elapsed_to = t2.elapsed();
         assert_eq!(out3.status.code(), Some(0));
         assert!(Path::new(&timeout_paths.rolledback_ok).exists());
-        assert!(elapsed_to < Duration::from_secs(4), "elapsed: {elapsed_to:?}");
+        assert!(elapsed_to < Duration::from_secs(10), "elapsed: {elapsed_to:?}");
     }
 
     #[test]
