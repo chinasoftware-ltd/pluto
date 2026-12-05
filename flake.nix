@@ -301,6 +301,7 @@
             (multiHive.nodeMeta.raspi-01.port == null)
 
             (multiHive.nodeMeta.nuc-01.system == "x86_64-linux")
+            (multiHive.nodeMeta.nuc-01.nixosRelease == nixpkgs.lib.trivial.release)
             (multiHive.nodeMeta.nuc-01.proxyJump == null)
             (multiHive.nodeMeta.nuc-01.sshOpts == [ ])
             (multiHive.nodeMeta.nuc-01.checks.api-ready.type == "http")
@@ -343,9 +344,13 @@
 
             (wrappedHive.meta.name == "wrapped")
             (wrappedHive.nodeMeta.plain-host.host == "plain-host.corp.internal")
+            (wrappedHive.nodeMeta.plain-host.nixosRelease == nixpkgs.lib.trivial.release)
             (wrappedHive.nodeMeta.plain-host.port == null)
             (wrappedHive.nodeMeta.tagged-host.host == "tagged.custom.internal")
             (wrappedHive.nodeMeta.tagged-host.tags == [ "existing" ])
+
+            (builtins.isString multiHive.nodeMeta.raspi-01.nixosRelease)
+            (multiHive.nodeMeta.raspi-01.nixosRelease == nixpkgs.lib.trivial.release)
 
             (rolloutNullHive.meta.rollout.concurrency == 16)
             (rolloutNullHive.meta.rollout.canary == 1)

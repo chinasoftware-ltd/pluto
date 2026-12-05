@@ -9,6 +9,7 @@ use crate::events::{
     AppState, DeployMode, EventEnvelope, EventReceiver, HostPhase, HostView, LogStream,
     PlutoEvent, RunRecorder, WaveStatus,
 };
+use crate::ui::inline::UiPauseReceiver;
 use crate::ui::theme::format_elapsed;
 
 /// Spawns the event consumer task that records, reduces, and renders run events.
@@ -17,21 +18,66 @@ pub fn run_event_consumer(
     mode: OutputMode,
     no_color: bool,
     mut recorder: Option<RunRecorder>,
+    mut pause_rx: Option<UiPauseReceiver>,
 ) -> JoinHandle<AppState> {
     tokio::spawn(async move {
         let mut state = AppState::default();
-        while let Some(env) = rx.recv().await {
-            if let Some(rec) = &mut recorder
-                && let Err(err) = rec.record(&env)
-            {
-                warn!("failed to write run log: {err}");
+        let mut paused = false;
+        loop {
+            tokio::select! {
+                maybe_env = rx.recv(), if !paused => match maybe_env {
+                    Some(env) => {
+                        record_and_render(&mut state, &mut recorder, &env, mode, no_color);
+                    }
+                    None => break,
+                },
+                res = wait_headless_pause(&mut pause_rx), if pause_rx.is_some() => match res {
+                    Ok((seq, want_pause)) => {
+                        paused = want_pause;
+                        if paused {
+                            while let Some(env) = rx.try_recv() {
+                                record_and_render(&mut state, &mut recorder, &env, mode, no_color);
+                            }
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            let _ = std::io::Write::flush(&mut std::io::stderr());
+                        }
+                        if let Some(p) = &pause_rx {
+                            p.ack(seq);
+                        }
+                    }
+                    Err(()) => {
+                        pause_rx = None;
+                        paused = false;
+                    }
+                }
             }
-            state.apply(&env);
-            render_streaming_event(&state, &env, mode, no_color);
         }
         state.dropped_logs = rx.dropped_logs();
         state
     })
+}
+
+async fn wait_headless_pause(rx: &mut Option<UiPauseReceiver>) -> Result<(u64, bool), ()> {
+    let Some(receiver) = rx.as_mut() else {
+        return Err(());
+    };
+    receiver.changed().await
+}
+
+fn record_and_render(
+    state: &mut AppState,
+    recorder: &mut Option<RunRecorder>,
+    env: &EventEnvelope,
+    mode: OutputMode,
+    no_color: bool,
+) {
+    if let Some(rec) = recorder
+        && let Err(err) = rec.record(env)
+    {
+        warn!("failed to write run log: {err}");
+    }
+    state.apply(env);
+    render_streaming_event(state, env, mode, no_color);
 }
 
 fn render_streaming_event(state: &AppState, env: &EventEnvelope, mode: OutputMode, no_color: bool) {
@@ -1144,5 +1190,60 @@ mod tests {
         let col0 = lines[0].find("success").unwrap();
         let col1 = lines[1].find("success").unwrap();
         assert_eq!(col0, col1);
+    }
+
+    #[tokio::test]
+    async fn plain_consumer_pause_drains_holds_and_resumes_cleanly() {
+        use std::time::Duration;
+        use crate::events::EventBus;
+        use crate::ops::replay::load_run_log;
+        use crate::ui::ui_pause_channel;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorder = RunRecorder::create_in(dir.path(), "plain-pause").unwrap();
+        let log_path = recorder.path().to_path_buf();
+
+        let (tx, rx) = EventBus::channel();
+        let (pause_handle, pause_rx) = ui_pause_channel();
+        let handle = run_event_consumer(
+            rx,
+            OutputMode::Plain,
+            true,
+            Some(recorder),
+            Some(pause_rx),
+        );
+
+        tx.emit(PlutoEvent::HostDiscovered {
+            host: "h1".into(),
+            wave: 1,
+            arch: "x86_64-linux".into(),
+            build_on_target: false,
+        });
+        let guard1 = tokio::time::timeout(Duration::from_secs(2), pause_handle.pause())
+            .await
+            .unwrap();
+        assert_eq!(load_run_log(&log_path).unwrap().len(), 1);
+
+        tx.emit(PlutoEvent::HostPhase {
+            host: "h1".into(),
+            phase: HostPhase::Evaluated,
+            detail: None,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(load_run_log(&log_path).unwrap().len(), 1);
+        drop(guard1);
+
+        let guard2 = tokio::time::timeout(Duration::from_secs(2), pause_handle.pause())
+            .await
+            .unwrap();
+        assert_eq!(load_run_log(&log_path).unwrap().len(), 2);
+        drop(tx);
+        drop(guard2);
+
+        let state = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.hosts["h1"].phase, HostPhase::Evaluated);
     }
 }

@@ -239,6 +239,7 @@ mod tests {
             run_id: "replay",
             control_rx: Mutex::new(None),
             shutdown: Arc::clone(&shutdown),
+            ui_pause: None,
         };
 
         run_replay_from_path(&ctx, &path, ReplaySpeed::Instant)
@@ -264,6 +265,7 @@ mod tests {
             run_id: "replay-2",
             control_rx: Mutex::new(None),
             shutdown: shutdown2,
+            ui_pause: None,
         };
 
         tokio::spawn(async move {

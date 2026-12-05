@@ -32,6 +32,7 @@ use crate::cli::TargetArgs;
 use crate::config::UserConfig;
 use crate::eval::NixEvaluator;
 use crate::events::{ControlMsg, EventSender};
+use crate::ui::{UiPauseGuard, UiPauseHandle};
 
 /// Shared context passed into fleet operation runners.
 pub struct OpsContext<'a> {
@@ -42,12 +43,21 @@ pub struct OpsContext<'a> {
     pub run_id: &'a str,
     pub control_rx: Mutex<Option<mpsc::Receiver<ControlMsg>>>,
     pub shutdown: Arc<Notify>,
+    pub ui_pause: Option<UiPauseHandle>,
 }
 
 impl OpsContext<'_> {
     /// Takes the optional operator control channel receiver once for the wave runner.
     pub fn take_control_rx(&self) -> Option<mpsc::Receiver<ControlMsg>> {
         self.control_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Pauses inline or plain UI consumer output while an interactive TTY prompt runs.
+    pub async fn pause_ui(&self) -> Option<UiPauseGuard> {
+        match &self.ui_pause {
+            Some(handle) => Some(handle.pause().await),
+            None => None,
+        }
     }
 }
 

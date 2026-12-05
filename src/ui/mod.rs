@@ -14,5 +14,8 @@ pub mod theme;
 pub mod tui;
 
 pub use headless::run_event_consumer;
-pub use inline::{InlineConsumerConfig, run_inline_consumer};
+pub use inline::{
+    InlineConsumerConfig, UiPauseGuard, UiPauseHandle, UiPauseReceiver, run_inline_consumer,
+    ui_pause_channel,
+};
 pub use tui::{TuiConsumerConfig, run_tui_consumer};

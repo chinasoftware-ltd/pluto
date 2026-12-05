@@ -950,6 +950,7 @@ mod tests {
             max_failures: None,
             pause_between_waves: false,
             force: false,
+            allow_release_upgrade: false,
             no_rollback: false,
         };
         let policy = WavePolicy::from_rollout(&rollout, &default_args);

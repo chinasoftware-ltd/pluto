@@ -330,6 +330,11 @@ pub enum OpsError {
         behind: usize,
     },
 
+    #[snafu(display(
+        "NixOS release change detected on {count} host(s) ({hosts}); live activation across releases can break running services: run 'pluto apply boot' and reboot first, or pass --allow-release-upgrade"
+    ))]
+    ReleaseUpgradeRequiresConfirmation { count: usize, hosts: String },
+
     #[snafu(display("host '{host}' is locked by {holder}"))]
     LockHeld { host: String, holder: String },
 }
@@ -341,7 +346,8 @@ impl OpsError {
             Self::NoHivesConfigured
             | Self::InvalidDuration { .. }
             | Self::UnlockRequiresForce
-            | Self::RepoBehindUpstream { .. } => 2,
+            | Self::RepoBehindUpstream { .. }
+            | Self::ReleaseUpgradeRequiresConfirmation { .. } => 2,
             Self::LockHeld { .. } => 3,
         }
     }
@@ -575,6 +581,16 @@ mod tests {
             }
             .exit_code(),
             3
+        );
+        assert_eq!(
+            PlutoError::Ops {
+                source: OpsError::ReleaseUpgradeRequiresConfirmation {
+                    count: 1,
+                    hosts: "web-01: 25.11 -> 26.05".into(),
+                }
+            }
+            .exit_code(),
+            2
         );
         assert_eq!(PlutoError::Interrupted.exit_code(), 130);
     }

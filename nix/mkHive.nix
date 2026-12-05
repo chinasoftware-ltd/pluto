@@ -382,6 +382,7 @@ let
   nodeMeta = builtins.mapAttrs (_name: cfg:
     cfg.config.deployment // {
       system = cfg.config.nixpkgs.hostPlatform.system;
+      nixosRelease = cfg.config.system.nixos.release;
     }
   ) nixosConfigurations;
 

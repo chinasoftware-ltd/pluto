@@ -1079,6 +1079,7 @@ mod tests {
             build_local,
             build_on_target,
             system: "x86_64-linux".to_string(),
+            nixos_release: None,
             attic: None,
             magic_rollback: MagicRollbackConfig {
                 enable: true,

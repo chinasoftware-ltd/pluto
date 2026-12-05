@@ -178,8 +178,13 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub pause_between_waves: bool,
 
+    /// Redeploy unchanged hosts and bypass behind-upstream prompts (unreachable hosts still fail preflight on switch/test unless --allow-release-upgrade is set).
     #[arg(long)]
     pub force: bool,
+
+    /// Allow live switch or test across a NixOS release change without interactive confirmation.
+    #[arg(long)]
+    pub allow_release_upgrade: bool,
 
     #[arg(long)]
     pub no_rollback: bool,
@@ -414,6 +419,7 @@ mod tests {
             default_apply.command,
             Command::Apply(ApplyArgs {
                 action: ApplyAction::Switch,
+                allow_release_upgrade: false,
                 ..
             })
         ));
@@ -475,6 +481,7 @@ mod tests {
             "1",
             "--pause-between-waves",
             "--force",
+            "--allow-release-upgrade",
             "--no-rollback",
             "--build-local",
             "--build-on-target",
@@ -495,6 +502,7 @@ mod tests {
                 assert_eq!(args.max_failures, Some(MaxFailures::Count(1)));
                 assert!(args.pause_between_waves);
                 assert!(args.force);
+                assert!(args.allow_release_upgrade);
                 assert!(args.no_rollback);
             }
             other => panic!("unexpected command: {other:?}"),

@@ -484,6 +484,7 @@ mod tests {
                 build_local: None,
                 build_on_target: false,
                 system: "x86_64-linux".into(),
+                nixos_release: None,
                 attic: None,
                 magic_rollback: MagicRollbackConfig {
                     enable: true,

@@ -325,6 +325,25 @@ impl EventReceiver {
         }
     }
 
+    /// Receives an already-buffered event without awaiting, prioritizing lifecycle events.
+    pub fn try_recv(&mut self) -> Option<EventEnvelope> {
+        if !self.state_closed {
+            match self.state_rx.try_recv() {
+                Ok(env) => return Some(env),
+                Err(mpsc::error::TryRecvError::Disconnected) => self.state_closed = true,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.log_closed {
+            match self.log_rx.try_recv() {
+                Ok(env) => return Some(env),
+                Err(mpsc::error::TryRecvError::Disconnected) => self.log_closed = true,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+        None
+    }
+
     /// Returns the number of dropped log events observed on the sender side.
     pub fn dropped_logs(&self) -> usize {
         self.dropped_logs.load(Ordering::Relaxed)
@@ -946,5 +965,28 @@ mod tests {
         assert_eq!(state.hosts["a"].detail.as_deref(), Some("ready"));
         assert!(state.waves.contains_key(&0));
         assert!(!state.waves.contains_key(&1));
+    }
+
+    #[test]
+    fn event_receiver_try_recv_prioritizes_state_and_handles_closed_channels() {
+        let (tx, mut rx) = EventBus::channel();
+        assert!(rx.try_recv().is_none());
+
+        tx.emit_log("h1", LogStream::Stdout, "log line");
+        tx.emit(PlutoEvent::HostPhase {
+            host: "h1".into(),
+            phase: HostPhase::Evaluated,
+            detail: None,
+        });
+
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(first.event, PlutoEvent::HostPhase { .. }));
+        let second = rx.try_recv().unwrap();
+        assert!(matches!(second.event, PlutoEvent::HostLog { .. }));
+        assert!(rx.try_recv().is_none());
+
+        drop(tx);
+        assert!(rx.try_recv().is_none());
+        assert!(rx.try_recv().is_none());
     }
 }

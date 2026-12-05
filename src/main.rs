@@ -16,7 +16,7 @@ use pluto::ops::{
 };
 use pluto::ui::{
     InlineConsumerConfig, TuiConsumerConfig, run_event_consumer, run_inline_consumer,
-    run_tui_consumer,
+    run_tui_consumer, ui_pause_channel,
 };
 
 #[tokio::main]
@@ -142,6 +142,13 @@ async fn run_with_bus(
         (None, None)
     };
 
+    let (ui_pause_handle, ui_pause_rx) = if matches!(ui_mode, UiMode::Inline | UiMode::Plain) {
+        let (handle, pause_rx) = ui_pause_channel();
+        (Some(handle), Some(pause_rx))
+    } else {
+        (None, None)
+    };
+
     let consumer = match ui_mode {
         UiMode::Tui => {
             let tui_cfg = TuiConsumerConfig {
@@ -160,11 +167,12 @@ async fn run_with_bus(
                 is_replay,
                 run_id: Some(run_id.clone()),
                 recorder,
+                pause: ui_pause_rx,
             };
             run_inline_consumer(rx, inline_cfg)
         }
-        UiMode::Plain => run_event_consumer(rx, OutputMode::Plain, no_color, recorder),
-        UiMode::Json => run_event_consumer(rx, OutputMode::Json, no_color, recorder),
+        UiMode::Plain => run_event_consumer(rx, OutputMode::Plain, no_color, recorder, ui_pause_rx),
+        UiMode::Json => run_event_consumer(rx, OutputMode::Json, no_color, recorder, None),
     };
 
     let evaluator = NixEvaluator::from_target(&cli.target);
@@ -177,6 +185,7 @@ async fn run_with_bus(
             run_id: &run_id,
             control_rx: Mutex::new(control_rx),
             shutdown: Arc::clone(&shutdown),
+            ui_pause: ui_pause_handle,
         };
         match &cli.command {
             Command::Eval(_) => unreachable!("eval runs directly without event bus"),

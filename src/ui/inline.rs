@@ -1,9 +1,12 @@
 use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::MoveUp;
 use crossterm::queue;
 use crossterm::terminal::{Clear, ClearType};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -17,12 +20,83 @@ use crate::ui::headless::{
 };
 use crate::ui::theme::{format_elapsed, spinner_frame};
 
+/// Coordinates pausing UI consumer output while an interactive TTY prompt runs.
+#[derive(Clone)]
+pub struct UiPauseHandle {
+    seq: Arc<AtomicU64>,
+    req_tx: watch::Sender<(u64, bool)>,
+    ack_rx: watch::Receiver<u64>,
+}
+
+/// Consumer half of `UiPauseHandle` passed to inline or plain event consumers.
+pub struct UiPauseReceiver {
+    req_rx: watch::Receiver<(u64, bool)>,
+    ack_tx: watch::Sender<u64>,
+}
+
+impl UiPauseReceiver {
+    pub(crate) async fn changed(&mut self) -> Result<(u64, bool), ()> {
+        self.req_rx.changed().await.map_err(|_| ())?;
+        Ok(*self.req_rx.borrow())
+    }
+
+    pub(crate) fn ack(&self, seq: u64) {
+        let _ = self.ack_tx.send(seq);
+    }
+}
+
+/// RAII guard that resumes UI consumer output when dropped.
+pub struct UiPauseGuard {
+    seq: Arc<AtomicU64>,
+    req_tx: watch::Sender<(u64, bool)>,
+}
+
+impl Drop for UiPauseGuard {
+    fn drop(&mut self) {
+        let next = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.req_tx.send((next, false));
+    }
+}
+
+impl UiPauseHandle {
+    /// Pauses consumer output, drains buffered events, and returns an RAII resume guard.
+    pub async fn pause(&self) -> UiPauseGuard {
+        let target = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut ack_rx = self.ack_rx.clone();
+        let _ = self.req_tx.send((target, true));
+        while *ack_rx.borrow() < target {
+            if ack_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        UiPauseGuard {
+            seq: Arc::clone(&self.seq),
+            req_tx: self.req_tx.clone(),
+        }
+    }
+}
+
+/// Creates a connected UI pause handle and receiver pair.
+pub fn ui_pause_channel() -> (UiPauseHandle, UiPauseReceiver) {
+    let (req_tx, req_rx) = watch::channel((0, false));
+    let (ack_tx, ack_rx) = watch::channel(0);
+    (
+        UiPauseHandle {
+            seq: Arc::new(AtomicU64::new(0)),
+            req_tx,
+            ack_rx,
+        },
+        UiPauseReceiver { req_rx, ack_tx },
+    )
+}
+
 /// Configuration for the height-capped inline terminal renderer.
 pub struct InlineConsumerConfig {
     pub no_color: bool,
     pub is_replay: bool,
     pub run_id: Option<String>,
     pub recorder: Option<RunRecorder>,
+    pub pause: Option<UiPauseReceiver>,
 }
 
 /// Spawns the uncluttered inline live progress consumer for interactive terminals.
@@ -33,33 +107,43 @@ pub fn run_inline_consumer(mut rx: EventReceiver, mut cfg: InlineConsumerConfig)
         let mut tick = 0u64;
         let mut rendered_lines = 0usize;
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = false;
+        let mut paused = false;
+        let mut pause_rx = cfg.pause.take();
 
         loop {
             tokio::select! {
-                maybe_env = rx.recv() => match maybe_env {
+                maybe_env = rx.recv(), if !paused => match maybe_env {
                     Some(env) => {
-                        if let Some(rec) = &mut cfg.recorder
-                            && let Err(err) = rec.record(&env)
-                        {
-                            warn!("failed to write run log: {err}");
-                        }
-                        state.apply(&env);
-                        if let Some(line) = permanent_event_line(&state, &env, cfg.no_color) {
-                            clear_live_block(&mut rendered_lines);
-                            println!("{line}");
-                        }
-                        if matches!(env.event, PlutoEvent::RunFinished { .. }) {
-                            clear_live_block(&mut rendered_lines);
-                            print_final_summary(&state, &cfg);
-                            dirty = false;
-                        } else {
-                            dirty = true;
-                        }
+                        apply_inline_event(&mut state, &mut cfg, &env, &mut rendered_lines, &mut dirty);
                     }
                     None => break,
                 },
-                _ = ticker.tick() => {
+                res = wait_pause_change(&mut pause_rx), if pause_rx.is_some() => match res {
+                    Ok((seq, want_pause)) => {
+                        paused = want_pause;
+                        if paused {
+                            while let Some(env) = rx.try_recv() {
+                                apply_inline_event(&mut state, &mut cfg, &env, &mut rendered_lines, &mut dirty);
+                            }
+                            clear_live_block(&mut rendered_lines);
+                            let _ = io::stdout().flush();
+                            let _ = io::stderr().flush();
+                        } else {
+                            dirty = true;
+                            ticker.reset();
+                        }
+                        if let Some(p) = &pause_rx {
+                            p.ack(seq);
+                        }
+                    }
+                    Err(()) => {
+                        pause_rx = None;
+                        paused = false;
+                    }
+                },
+                _ = ticker.tick(), if !paused => {
                     tick = tick.wrapping_add(1);
                     if state.exit_code.is_none() && (!state.hosts.is_empty() || dirty) {
                         let (w, h) = crossterm::terminal::size().unwrap_or((100, 24));
@@ -75,6 +159,39 @@ pub fn run_inline_consumer(mut rx: EventReceiver, mut cfg: InlineConsumerConfig)
         state.dropped_logs = rx.dropped_logs();
         state
     })
+}
+
+async fn wait_pause_change(rx: &mut Option<UiPauseReceiver>) -> Result<(u64, bool), ()> {
+    let Some(receiver) = rx.as_mut() else {
+        return Err(());
+    };
+    receiver.changed().await
+}
+
+fn apply_inline_event(
+    state: &mut AppState,
+    cfg: &mut InlineConsumerConfig,
+    env: &EventEnvelope,
+    rendered_lines: &mut usize,
+    dirty: &mut bool,
+) {
+    if let Some(rec) = &mut cfg.recorder
+        && let Err(err) = rec.record(env)
+    {
+        warn!("failed to write run log: {err}");
+    }
+    state.apply(env);
+    if let Some(line) = permanent_event_line(state, env, cfg.no_color) {
+        clear_live_block(rendered_lines);
+        println!("{line}");
+    }
+    if matches!(env.event, PlutoEvent::RunFinished { .. }) {
+        clear_live_block(rendered_lines);
+        print_final_summary(state, cfg);
+        *dirty = false;
+    } else {
+        *dirty = true;
+    }
 }
 
 fn clear_live_block(rendered_lines: &mut usize) {
@@ -830,5 +947,64 @@ mod tests {
 
         let stopping_lines = build_inline_lines(&state, 1, Duration::from_secs(4), 100, 24, true);
         assert!(stopping_lines.iter().any(|l| l.contains("Wave 1") && l.contains("stopping")));
+    }
+
+    #[tokio::test]
+    async fn inline_pause_handle_synchronizes_repeated_pauses_and_exits_cleanly() {
+        use crate::events::EventBus;
+        use crate::ops::replay::load_run_log;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorder = RunRecorder::create_in(dir.path(), "pause-test").unwrap();
+        let log_path = recorder.path().to_path_buf();
+
+        let (tx, rx) = EventBus::channel();
+        let (pause_handle, pause_rx) = ui_pause_channel();
+        let handle = run_inline_consumer(
+            rx,
+            InlineConsumerConfig {
+                no_color: true,
+                is_replay: false,
+                run_id: Some("pause-test".into()),
+                recorder: Some(recorder),
+                pause: Some(pause_rx),
+            },
+        );
+
+        tx.emit(PlutoEvent::HostDiscovered {
+            host: "h1".into(),
+            wave: 1,
+            arch: "x86_64-linux".into(),
+            build_on_target: false,
+        });
+        let guard1 = tokio::time::timeout(Duration::from_secs(2), pause_handle.pause())
+            .await
+            .unwrap();
+        let drained = load_run_log(&log_path).unwrap();
+        assert_eq!(drained.len(), 1);
+
+        tx.emit(PlutoEvent::HostPhase {
+            host: "h1".into(),
+            phase: HostPhase::Evaluated,
+            detail: None,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let while_paused = load_run_log(&log_path).unwrap();
+        assert_eq!(while_paused.len(), 1);
+        drop(guard1);
+
+        let guard2 = tokio::time::timeout(Duration::from_secs(2), pause_handle.pause())
+            .await
+            .unwrap();
+        let after_resume = load_run_log(&log_path).unwrap();
+        assert_eq!(after_resume.len(), 2);
+        drop(tx);
+        drop(guard2);
+
+        let state = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.hosts["h1"].phase, HostPhase::Evaluated);
     }
 }

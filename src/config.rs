@@ -427,6 +427,8 @@ pub struct NodeMeta {
     #[serde(default)]
     pub build_on_target: bool,
     pub system: String,
+    #[serde(default)]
+    pub nixos_release: Option<String>,
     pub attic: Option<NodeAtticConfig>,
     pub magic_rollback: MagicRollbackConfig,
     #[serde(default)]
@@ -691,6 +693,7 @@ office = "/opt/hives/office-local"
                 "wave": 0,
                 "buildOnTarget": false,
                 "system": "x86_64-linux",
+                "nixosRelease": "25.11",
                 "attic": { "substituter": "https://attic.internal/fleet", "publicKey": null },
                 "magicRollback": { "enable": true, "activateTimeoutSecs": 120, "soakSecs": 10 },
                 "watchUnits": ["my-api.service"],
@@ -711,6 +714,7 @@ office = "/opt/hives/office-local"
         assert_eq!(node.user, None);
         assert_eq!(node.port, None);
         assert_eq!(node.wave, 0);
+        assert_eq!(node.nixos_release.as_deref(), Some("25.11"));
         assert_eq!(node.checks["api-ready"].kind, CheckKind::Http);
         assert_eq!(node.checks["api-ready"].origin, CheckOrigin::Remote);
 
